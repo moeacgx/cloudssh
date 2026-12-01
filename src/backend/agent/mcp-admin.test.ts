@@ -365,4 +365,339 @@ describe("MCP key and history management", () => {
     auth.apiKeyId = 1;
     expect((await fetch(url)).status).toBe(401);
   });
+
+  describe("editing an existing key", () => {
+    const state = {
+      userId: "owner",
+      manageable: [
+        { id: "p1", name: "One" },
+        { id: "p2", name: "Two" },
+      ],
+      isInstanceAdmin: false,
+      mfaVerifiedAt: undefined as number | undefined,
+    };
+    let base = "";
+    let security: AgentSecurityStore | undefined;
+
+    async function start() {
+      state.userId = "owner";
+      state.isInstanceAdmin = false;
+      state.mfaVerifiedAt = Math.floor(Date.now() / 1000);
+      state.manageable = [
+        { id: "p1", name: "One" },
+        { id: "p2", name: "Two" },
+      ];
+      security = new AgentSecurityStore(":memory:");
+      const history = security.createMcpHistory(sqlite);
+      const credentials = new SqliteAgentCredentialStore(
+        sqlite,
+        undefined,
+        async () => ["p1", "p2"],
+      );
+      const app = express();
+      app.use(express.json());
+      app.use(
+        "/admin",
+        createMcpAdminRouter(
+          {
+            sqlite,
+            authenticate: (req, _res, next) => {
+              Object.assign(req as AuthenticatedRequest, {
+                userId: state.userId,
+                sessionId: "session",
+                mfaVerifiedAt: state.mfaVerifiedAt,
+              });
+              next();
+            },
+            listManageableProjects: async () => state.manageable,
+            isInstanceAdmin: async () => state.isInstanceAdmin,
+          },
+          new McpHistory(sqlite),
+          {} as McpServices,
+        ),
+      );
+      app.use(
+        "/mcp",
+        createMcpRouter(
+          {} as McpServices,
+          createAgentAuthMiddleware(credentials),
+          (entry) => history.record(entry),
+        ),
+      );
+      await new Promise<void>((resolve) => {
+        server = app.listen(0, "127.0.0.1", resolve);
+      });
+      const address = server!.address();
+      if (!address || typeof address === "string")
+        throw new Error("No listen address");
+      base = `http://127.0.0.1:${address.port}`;
+    }
+    afterEach(() => {
+      security?.close();
+      security = undefined;
+    });
+
+    const patch = (id: string, body: unknown) =>
+      fetch(`${base}/admin/tokens/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    async function listedTools(secret: string) {
+      const client = new Client({ name: "edit-test", version: "1.0" });
+      try {
+        await client.connect(
+          new StreamableHTTPClientTransport(new URL(`${base}/mcp`), {
+            requestInit: { headers: { Authorization: `Bearer ${secret}` } },
+          }),
+        );
+        return (await client.listTools()).tools.map((tool) => tool.name).sort();
+      } finally {
+        await client.close();
+      }
+    }
+    const credentialRow = (id: string) =>
+      sqlite
+        .prepare(
+          `SELECT token_hash, token_salt, token_prefix, is_active, revoked_at,
+                  project_id, service_account_id, created_by_user_id, created_at
+             FROM agent_access_tokens WHERE id = ?`,
+        )
+        .get(id) as Record<string, unknown>;
+    const scopesOf = (id: string) =>
+      JSON.parse(
+        (
+          sqlite
+            .prepare("SELECT scopes FROM agent_access_tokens WHERE id = ?")
+            .get(id) as { scopes: string }
+        ).scopes,
+      ) as string[];
+
+    it("grants a tool added after creation without rotating the secret", async () => {
+      await start();
+      const created = await key();
+      const sibling = (await new AgentTokenAdminRepository(sqlite).createToken({
+        ...input,
+        name: "Sibling",
+        scopes: ["files:read"],
+      }))!;
+      const history = security!.createMcpHistory(sqlite);
+      await history.record({
+        tokenId: created.id,
+        tool: "cloudssh_context",
+        projectId: "p1",
+        success: true,
+        durationMs: 1,
+        code: null,
+      });
+      const before = credentialRow(created.id);
+      const siblingBefore = credentialRow(sibling.id);
+      const siblingScopes = scopesOf(sibling.id);
+      const invocationsBefore = sqlite
+        .prepare("SELECT COUNT(*) AS n FROM mcp_invocations")
+        .get();
+
+      const withoutJobs = await listedTools(created.token);
+      expect(withoutJobs).toContain("cloudssh_sessions_list");
+      expect(withoutJobs).not.toContain("cloudssh_jobs_execute");
+
+      const response = await patch(created.id, {
+        tools: [
+          "cloudssh_sessions_list",
+          "cloudssh_sessions_status",
+          "cloudssh_jobs_execute",
+        ],
+      });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("cache-control")).toContain("no-store");
+      const body = await response.json();
+      expect([...body.token.scopes].sort()).toEqual([
+        "jobs:execute",
+        "sessions:read",
+      ]);
+      // 响应与列表都不带密钥、哈希或盐。
+      const serialized =
+        JSON.stringify(body) +
+        JSON.stringify(
+          await new AgentTokenAdminRepository(sqlite).listTokens({
+            userId: "owner",
+            manageableProjectIds: ["p1", "p2"],
+            isInstanceAdmin: false,
+          }),
+        );
+      for (const forbidden of [
+        created.token,
+        before.token_hash as string,
+        before.token_salt as string,
+      ]) {
+        expect(serialized).not.toContain(forbidden);
+      }
+      expect(body.token).not.toHaveProperty("token");
+      expect(body.token).not.toHaveProperty("tokenHash");
+
+      // 密钥材料逐字段未变，原明文仍可鉴权并立即看到新工具。
+      expect(credentialRow(created.id)).toEqual(before);
+      const afterGrant = await listedTools(created.token);
+      expect(afterGrant).toEqual(
+        expect.arrayContaining([
+          "cloudssh_jobs_cancel",
+          "cloudssh_jobs_execute",
+          "cloudssh_jobs_list",
+          "cloudssh_jobs_status",
+          "cloudssh_sessions_list",
+        ]),
+      );
+      expect(afterGrant).not.toContain("cloudssh_files_list");
+
+      // 取消 sessions:read 下的最后一个工具就移除该范围；jobs 工具仍在。
+      const trimmed = await patch(created.id, {
+        tools: ["cloudssh_jobs_status"],
+      });
+      expect(trimmed.status).toBe(200);
+      expect(scopesOf(created.id)).toEqual(["jobs:execute"]);
+      const afterTrim = await listedTools(created.token);
+      expect(afterTrim).not.toContain("cloudssh_sessions_list");
+      expect(afterTrim).toContain("cloudssh_jobs_execute");
+
+      // 不删除令牌、不清审计、不改其他令牌。
+      expect(credentialRow(created.id)).toEqual(before);
+      expect(credentialRow(sibling.id)).toEqual(siblingBefore);
+      expect(scopesOf(sibling.id)).toEqual(siblingScopes);
+      expect(
+        sqlite.prepare("SELECT COUNT(*) AS n FROM mcp_invocations").get(),
+      ).toEqual(invocationsBefore);
+    });
+
+    it("rejects unknown scopes, tools and fields, and an empty selection", async () => {
+      await start();
+      const created = await key();
+      const before = credentialRow(created.id);
+      const scopesBefore = scopesOf(created.id);
+      const cases: Array<[unknown, string]> = [
+        [{ scopes: ["jobs:execute", "root:all"] }, "scopes 无效"],
+        [{ scopes: [] }, "scopes 无效"],
+        [{ tools: [] }, "scopes 无效"],
+        [{ tools: ["cloudssh_context"] }, "scopes 无效"],
+        [{ tools: ["cloudssh_nope"] }, "tools 包含未知工具"],
+        [
+          { tools: ["cloudssh_jobs_status"], scopes: ["jobs:execute"] },
+          "scopes 与 tools 只能提供一个",
+        ],
+        [{ rotate: true }, "不支持修改 rotate"],
+        [{ token: "cssh_forged" }, "不支持修改 token"],
+        [{ tokenHash: "x" }, "不支持修改 tokenHash"],
+        [{}, "没有可保存的修改"],
+        [{ expiresAt: "2000-01-01T00:00:00.000Z" }, "expiresAt 必须是未来时间"],
+        [{ maxConcurrentSessions: 0 }, "maxConcurrentSessions 无效"],
+        [{ projectIds: ["unmanaged"] }, "projectIds 包含无权管理的项目"],
+      ];
+      for (const [body, message] of cases) {
+        const response = await patch(created.id, body);
+        expect(response.status, JSON.stringify(body)).toBe(400);
+        expect((await response.json()).error).toBe(message);
+      }
+      expect(scopesOf(created.id)).toEqual(scopesBefore);
+      expect(credentialRow(created.id)).toEqual(before);
+      expect(await listedTools(created.token)).toContain(
+        "cloudssh_sessions_list",
+      );
+    });
+
+    it("keeps scopes outside the catalog when choosing tools", async () => {
+      await start();
+      const created = await key();
+      sqlite
+        .prepare("UPDATE agent_access_tokens SET scopes = ? WHERE id = ?")
+        .run(JSON.stringify(["sessions:read", "servers:create"]), created.id);
+      // servers:create 不在目录里，界面无法勾选，不能因此被悄悄移除。
+      expect(
+        (await patch(created.id, { tools: ["cloudssh_files_list"] })).status,
+      ).toBe(200);
+      expect([...scopesOf(created.id)].sort()).toEqual([
+        "files:read",
+        "servers:create",
+      ]);
+    });
+
+    it("updates name, expiry, concurrency and projects but never the origin project", async () => {
+      await start();
+      const created = await key();
+      const before = credentialRow(created.id);
+      const expiresAt = new Date(Date.now() + 86_400_000).toISOString();
+      const renamed = await patch(created.id, {
+        name: "Renamed",
+        expiresAt,
+        maxConcurrentSessions: 5,
+        projectIds: ["p1"],
+      });
+      expect(renamed.status).toBe(200);
+      expect((await renamed.json()).token).toMatchObject({
+        name: "Renamed",
+        expiresAt,
+        maxConcurrentSessions: 5,
+        projectIds: ["p1"],
+        scopes: ["sessions:read"],
+      });
+      const grants = () =>
+        sqlite
+          .prepare(
+            "SELECT project_id FROM agent_token_projects WHERE token_id = ? ORDER BY project_id",
+          )
+          .all(created.id);
+      expect(grants()).toEqual([{ project_id: "p1" }]);
+      expect(credentialRow(created.id)).toEqual(before);
+      expect(
+        (await patch(created.id, { projectIds: ["p1", "p2"] })).status,
+      ).toBe(200);
+      expect(grants()).toEqual([{ project_id: "p1" }, { project_id: "p2" }]);
+      expect((await patch(created.id, { projectIds: ["p2"] })).status).toBe(
+        400,
+      );
+      expect(grants()).toEqual([{ project_id: "p1" }, { project_id: "p2" }]);
+      expect((await patch(created.id, { expiresAt: null })).status).toBe(200);
+      expect(
+        (
+          sqlite
+            .prepare("SELECT expires_at FROM agent_access_tokens WHERE id = ?")
+            .get(created.id) as { expires_at: string | null }
+        ).expires_at,
+      ).toBeNull();
+    });
+
+    it("only lets creators edit: owner or instance admin, with recent MFA, never revoked keys", async () => {
+      await start();
+      const created = await key();
+      state.mfaVerifiedAt = undefined;
+      expect(
+        await (await patch(created.id, { name: "x" })).json(),
+      ).toMatchObject({ code: "MFA_STEP_UP_REQUIRED" });
+      state.mfaVerifiedAt = Math.floor(Date.now() / 1000);
+
+      state.userId = "other";
+      expect((await patch(created.id, { name: "x" })).status).toBe(404);
+      state.isInstanceAdmin = true;
+      expect((await patch(created.id, { name: "By admin" })).status).toBe(200);
+      state.isInstanceAdmin = false;
+      state.manageable = [];
+      expect((await patch(created.id, { name: "x" })).status).toBe(403);
+
+      state.userId = "owner";
+      state.manageable = [{ id: "p1", name: "One" }];
+      expect((await patch("missing", { name: "x" })).status).toBe(404);
+      await new AgentTokenAdminRepository(sqlite).revokeToken({
+        tokenId: created.id,
+        userId: "owner",
+        manageableProjectIds: ["p1"],
+        isInstanceAdmin: false,
+      });
+      expect((await patch(created.id, { name: "x" })).status).toBe(409);
+      expect(
+        (
+          sqlite
+            .prepare("SELECT name FROM agent_access_tokens WHERE id = ?")
+            .get(created.id) as { name: string }
+        ).name,
+      ).toBe("By admin");
+    });
+  });
 });

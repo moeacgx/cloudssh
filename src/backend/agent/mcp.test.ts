@@ -106,6 +106,16 @@ async function start(
 }
 
 describe("CloudSSH HTTP MCP", () => {
+  it("documents write constraints on mkdir and upload", () => {
+    const tools = createMcpTools(services, principal);
+    for (const name of ["cloudssh_files_mkdir", "cloudssh_files_upload"]) {
+      const description = tools.find((tool) => tool.name === name)?.description;
+      expect(description, name).toContain("writable by the connected SSH user");
+      expect(description, name).toContain("reuse the same request_id");
+      expect(description, name).toContain("OUTCOME_UNKNOWN");
+      expect(description, name).toContain("never retry with a new request_id");
+    }
+  });
   it("rejects unavailable file service before using an existing transfer manager", async () => {
     const upload = vi.fn().mockResolvedValue({ complete: false });
     const download = vi.fn().mockResolvedValue({ eof: true });

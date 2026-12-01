@@ -282,7 +282,7 @@ export function createMcpTools(
     ),
     tool(
       "cloudssh_files_upload",
-      "Upload binary chunks (max 256 KiB decoded, 64 MiB total). Use one request_id/size/lowercase SHA-256 for the whole file. Send contiguous offset/dataBase64 chunks; retry identical chunks on failure. Set finalize=true only when all bytes are staged. Staging expires after 10 idle minutes or restart; restart from offset 0 with the SAME request_id. Remote upload uses existing idempotency and replaces the destination file.",
+      "Upload binary chunks (max 256 KiB decoded, 64 MiB total). Use one request_id/size/lowercase SHA-256 for the whole file. Send contiguous offset/dataBase64 chunks; retry identical chunks on failure. Set finalize=true only when all bytes are staged. Staging expires after 10 idle minutes or restart; restart from offset 0 with the SAME request_id. Remote upload uses existing idempotency and replaces the destination file. Constraints: the target parent directory must be writable by the connected SSH user; reuse the same request_id for the whole operation; after OUTCOME_UNKNOWN stop and inspect the target before doing anything else, and never retry with a new request_id.",
       "files:write",
       {
         ...file,
@@ -324,7 +324,7 @@ export function createMcpTools(
     ),
     tool(
       "cloudssh_files_mkdir",
-      "Create a remote directory.",
+      "Create a remote directory. Constraints: the target parent directory must be writable by the connected SSH user; reuse the same request_id for the whole operation; after OUTCOME_UNKNOWN stop and inspect the target before doing anything else, and never retry with a new request_id.",
       "files:write",
       { ...file, ...write, recursive: z.boolean().default(false) },
       async (a, observer) =>

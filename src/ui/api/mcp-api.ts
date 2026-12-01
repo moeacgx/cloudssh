@@ -13,6 +13,10 @@ export interface McpKey {
   tokenPrefix: string;
   scopes: AgentScope[];
   projectIds: string[];
+  /** 创建时的来源项目；鉴权始终视其为已授权，编辑时不能移除。 */
+  originProjectId?: string;
+  accessMode?: "all" | "selected";
+  maxConcurrentSessions?: number;
   isActive: number;
   expiresAt: string | null;
   lastUsedAt: string | null;
@@ -82,6 +86,23 @@ export async function createMcpKey(input: {
       accessMode: "selected",
     })
   ).data.token as { token: string };
+}
+export interface McpKeyUpdate {
+  name?: string;
+  /** 勾选的工具名；服务端按当前目录换算所需范围。 */
+  tools?: string[];
+  expiresAt?: string | null;
+  maxConcurrentSessions?: number;
+  projectIds?: string[];
+}
+/** 编辑已有密钥；不会轮换密钥，也不会返回密钥明文。 */
+export async function updateMcpKey(id: string, input: McpKeyUpdate) {
+  return (
+    await agentApi.patch<{ token: McpKey }>(
+      `${prefix}/tokens/${encodeURIComponent(id)}`,
+      input,
+    )
+  ).data.token;
 }
 export async function revokeMcpKey(id: string) {
   await agentApi.delete(`${prefix}/tokens/${encodeURIComponent(id)}`);
