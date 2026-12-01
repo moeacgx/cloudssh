@@ -16,6 +16,7 @@ import {
   type MfaStepUpMethod,
 } from "@/components/MfaStepUpDialog";
 import { getMfaStepUpMethods } from "@/api/mfa-api";
+import { McpKeyEditDialog } from "./McpKeyEditDialog";
 import type { AgentScope } from "@/api/agent-admin-api";
 import {
   createMcpKey,
@@ -25,6 +26,8 @@ import {
   mcpConfiguration,
   mcpEndpoint,
   revokeMcpKey,
+  updateMcpKey,
+  type McpKeyUpdate,
   type McpKey,
   type McpTool,
   type McpRecord,
@@ -56,7 +59,7 @@ type PendingStepUp = {
   id: number;
   methods: MfaStepUpMethod[];
   retry: () => Promise<void>;
-  target: "create" | "revoke";
+  target: "create" | "revoke" | "edit";
   verifying: boolean;
 };
 
@@ -91,6 +94,7 @@ export function McpPanel() {
   const [concurrency, setConcurrency] = useState(1);
   const [secret, setSecret] = useState("");
   const [revoking, setRevoking] = useState<string | null>(null);
+  const [editing, setEditing] = useState<McpKey | null>(null);
   const [stepUp, setStepUp] = useState<PendingStepUp | null>(null);
   const pendingStepUp = useRef<PendingStepUp | null>(null);
   const stepUpGeneration = useRef(0);
@@ -123,7 +127,7 @@ export function McpPanel() {
   const mutate = async (
     action: () => Promise<void>,
     retry = true,
-    target: "create" | "revoke" = "create",
+    target: "create" | "revoke" | "edit" = "create",
   ) => {
     setBusy(true);
     setError("");
@@ -267,13 +271,25 @@ export function McpPanel() {
           {key.expiresAt ? new Date(key.expiresAt).toLocaleString() : "—"}
         </p>
       </div>
-      <Button
-        variant="outline"
-        disabled={!key.isActive || busy || Boolean(stepUp)}
-        onClick={() => setRevoking(key.id)}
-      >
-        {text("撤销", "Revoke")}
-      </Button>
+      <div className="flex gap-2">
+        <Button
+          variant="outline"
+          disabled={!key.isActive || busy || Boolean(stepUp)}
+          onClick={() => {
+            setError("");
+            setEditing(key);
+          }}
+        >
+          {text("编辑", "Edit")}
+        </Button>
+        <Button
+          variant="outline"
+          disabled={!key.isActive || busy || Boolean(stepUp)}
+          onClick={() => setRevoking(key.id)}
+        >
+          {text("撤销", "Revoke")}
+        </Button>
+      </div>
     </div>
   );
   return (
@@ -328,7 +344,7 @@ export function McpPanel() {
           </button>
         ))}
       </nav>
-      {error && (
+      {error && !editing && (
         <p role="alert" className="text-destructive">
           {error}
         </p>
@@ -815,8 +831,38 @@ export function McpPanel() {
           </Button>
         </DialogContent>
       </Dialog>
+      {editing && (
+        <McpKeyEditDialog
+          key={editing.id}
+          keyData={editing}
+          tools={tools}
+          projects={access.projects}
+          open={!stepUp}
+          busy={busy}
+          error={error}
+          text={text}
+          scopeLabel={scopeLabel}
+          onCancel={() => {
+            setError("");
+            setEditing(null);
+          }}
+          onSave={(input: McpKeyUpdate) => {
+            const id = editing.id;
+            void mutate(
+              async () => {
+                await updateMcpKey(id, input);
+                setEditing(null);
+                toast.success(text("已保存", "Saved"));
+                await refresh();
+              },
+              true,
+              "edit",
+            );
+          }}
+        />
+      )}
       <MfaStepUpDialog
-        open={stepUp?.target === "revoke"}
+        open={stepUp?.target === "revoke" || stepUp?.target === "edit"}
         methods={stepUp?.methods ?? []}
         verifying={stepUp?.verifying}
         onVerificationStart={() =>
@@ -826,6 +872,7 @@ export function McpPanel() {
           if (stepUp) endVerification(stepUp.id);
         }}
         onCancel={() => {
+          // 编辑时保留表单草稿，只关闭验证。
           cancelStepUp();
           setRevoking(null);
         }}

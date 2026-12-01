@@ -6,9 +6,20 @@ import {
 } from "./token-admin.js";
 import { mcpToolCatalog, type McpServices } from "./mcp-tools.js";
 import { McpHistory } from "./mcp-history.js";
+import type { AgentPrincipal } from "./types.js";
 export { McpHistory } from "./mcp-history.js";
 import { requireRecentMfa } from "./device-admin.js";
 import { isAdministrativeTransportAllowed } from "../utils/trust-loopback-proxy.js";
+
+const catalogPrincipal: AgentPrincipal = {
+  principalId: "catalog",
+  serviceAccountId: "",
+  projectId: "",
+  name: "",
+  scopes: [],
+  serverIds: [],
+  maxConcurrentSessions: 1,
+};
 
 export function createMcpAdminRouter(
   deps: AgentTokenAdminDependencies,
@@ -35,17 +46,7 @@ export function createMcpAdminRouter(
     next();
   });
   router.get("/catalog", (_req, res) => {
-    res.json({
-      tools: mcpToolCatalog(services, {
-        principalId: "catalog",
-        serviceAccountId: "",
-        projectId: "",
-        name: "",
-        scopes: [],
-        serverIds: [],
-        maxConcurrentSessions: 1,
-      }),
-    });
+    res.json({ tools: mcpToolCatalog(services, catalogPrincipal) });
   });
   router.get("/history", async (req, res, next) => {
     try {
@@ -79,6 +80,11 @@ export function createMcpAdminRouter(
       next(error);
     }
   });
-  router.use(createAgentTokenAdminRouter(deps));
+  router.use(
+    createAgentTokenAdminRouter(deps, {
+      // 编辑令牌时按当前进程的工具目录换算范围，新工具无需新建令牌即可勾选。
+      toolCatalog: () => mcpToolCatalog(services, catalogPrincipal),
+    }),
+  );
   return router;
 }

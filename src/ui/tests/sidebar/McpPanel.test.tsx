@@ -13,6 +13,7 @@ const http = vi.hoisted(() => ({
   defaults: { baseURL: "/cloudssh/" },
   get: vi.fn(),
   post: vi.fn(),
+  patch: vi.fn(),
   delete: vi.fn(),
 }));
 const verification = vi.hoisted(() => ({ post: vi.fn(), passkey: vi.fn() }));
@@ -306,6 +307,232 @@ describe("MCP management", () => {
         params: { page: 1, tool: "", tokenId: "", status: "error" },
       }),
     );
+  });
+  describe("editing an existing key", () => {
+    const catalog = [
+      { name: "cloudssh_context", description: "Context", scope: null },
+      {
+        name: "cloudssh_sessions_list",
+        description: "List",
+        scope: "sessions:read",
+      },
+      {
+        name: "cloudssh_sessions_status",
+        description: "Status",
+        scope: "sessions:read",
+      },
+      {
+        name: "cloudssh_jobs_execute",
+        description: "Run",
+        scope: "jobs:execute",
+      },
+      {
+        name: "cloudssh_jobs_status",
+        description: "Poll",
+        scope: "jobs:execute",
+      },
+    ].map((tool) => ({ ...tool, mutating: false, inputSchema: {} }));
+    const legacyKey = {
+      id: "k1",
+      name: "Legacy key",
+      tokenPrefix: ["cssh", "legacy0"].join("_"),
+      originProjectId: "p1",
+      accessMode: "selected",
+      maxConcurrentSessions: 2,
+      scopes: ["sessions:read"],
+      projectIds: ["p1"],
+      isActive: 1,
+      expiresAt: null,
+      lastUsedAt: null,
+      owner: { userId: "u", username: "me", isCurrentUser: true },
+    };
+
+    function serve(tools = catalog) {
+      http.get.mockImplementation(async (url: string) => ({
+        data: url.endsWith("catalog")
+          ? { tools }
+          : url.endsWith("history")
+            ? { records: [], total: 0 }
+            : {
+                projects: [
+                  { id: "p1", name: "Production" },
+                  { id: "p2", name: "Staging" },
+                ],
+                tokens: [legacyKey],
+              },
+      }));
+      http.patch.mockResolvedValue({ data: { token: legacyKey } });
+    }
+    async function openEditor() {
+      render(<McpPanel />);
+      fireEvent.click(screen.getByRole("button", { name: "Access keys" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+      return screen.findByRole("dialog");
+    }
+    const box = (name: string) =>
+      screen.getByRole("checkbox", {
+        name: new RegExp(name),
+      }) as HTMLInputElement;
+
+    it("pre-checks granted tools, leaves new ones unchecked and grants only on save", async () => {
+      serve();
+      await openEditor();
+      expect(box("cloudssh_sessions_list").checked).toBe(true);
+      expect(box("cloudssh_sessions_status").checked).toBe(true);
+      expect(box("cloudssh_jobs_execute").checked).toBe(false);
+      expect(box("cloudssh_jobs_status").checked).toBe(false);
+      expect(box("cloudssh_context").disabled).toBe(true);
+      expect(screen.getByText("Not granted")).toBeTruthy();
+      expect(
+        (
+          screen.getByRole("button", {
+            name: "Save changes",
+          }) as HTMLButtonElement
+        ).disabled,
+      ).toBe(true);
+      expect(screen.getByRole("dialog").textContent).not.toMatch(
+        /cssh_[A-Za-z0-9_-]{20,}/,
+      );
+
+      fireEvent.click(box("cloudssh_jobs_execute"));
+      expect(screen.getByText("Granted on save")).toBeTruthy();
+      expect(screen.getByText("Opened by scope")).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      await waitFor(() => expect(http.patch).toHaveBeenCalledTimes(1));
+      // 只提交变化的字段，没有任何密钥、哈希或轮换参数。
+      expect(http.patch).toHaveBeenCalledWith("/agent/admin/v1/mcp/tokens/k1", {
+        tools: [
+          "cloudssh_sessions_list",
+          "cloudssh_sessions_status",
+          "cloudssh_jobs_execute",
+        ],
+      });
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(http.post).not.toHaveBeenCalled();
+    });
+
+    it("removes a scope only after its last tool is unchecked and blocks an empty selection", async () => {
+      serve();
+      await openEditor();
+      fireEvent.click(box("cloudssh_sessions_list"));
+      expect(screen.getByText("Opened by scope")).toBeTruthy();
+      expect(screen.queryByText("Removed on save")).toBeNull();
+      fireEvent.click(box("cloudssh_sessions_status"));
+      expect(screen.getByText("Removed on save")).toBeTruthy();
+      expect(screen.getByRole("alert").textContent).toContain(
+        "Select at least one tool",
+      );
+      expect(
+        (
+          screen.getByRole("button", {
+            name: "Save changes",
+          }) as HTMLButtonElement
+        ).disabled,
+      ).toBe(true);
+      fireEvent.click(box("cloudssh_jobs_status"));
+      fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      await waitFor(() =>
+        expect(http.patch).toHaveBeenCalledWith(
+          "/agent/admin/v1/mcp/tokens/k1",
+          { tools: ["cloudssh_jobs_status"] },
+        ),
+      );
+    });
+
+    it("keeps the draft through MFA step-up and retries the same edit once", async () => {
+      serve();
+      http.patch.mockRejectedValueOnce({
+        response: {
+          data: { code: "MFA_STEP_UP_REQUIRED", methods: ["totp"] },
+        },
+      });
+      await openEditor();
+      fireEvent.change(
+        within(screen.getByRole("dialog")).getByLabelText("Name"),
+        {
+          target: { value: "Renamed key" },
+        },
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      const code = await screen.findByLabelText("auth.totpAuthenticatorLabel");
+      expect(http.patch).toHaveBeenCalledTimes(1);
+      fireEvent.change(code, { target: { value: "123456" } });
+      fireEvent.click(screen.getByRole("button", { name: "auth.verifyCode" }));
+      await waitFor(() => expect(http.patch).toHaveBeenCalledTimes(2));
+      expect(http.patch.mock.calls[1]).toEqual(http.patch.mock.calls[0]);
+      expect(http.patch.mock.calls[0][1]).toEqual({ name: "Renamed key" });
+    });
+
+    it("shows server errors inside the dialog and keeps it open", async () => {
+      serve();
+      http.patch.mockRejectedValueOnce({
+        response: { data: { error: "scopes 无效" } },
+      });
+      await openEditor();
+      fireEvent.click(box("cloudssh_jobs_status"));
+      fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      expect(
+        await within(screen.getByRole("dialog")).findByText("scopes 无效"),
+      ).toBeTruthy();
+      expect(screen.getAllByText("scopes 无效")).toHaveLength(1);
+    });
+
+    it("offers a tool that only exists in the catalog after the key was created", async () => {
+      // 1. 旧目录还没有 jobs 工具，密钥就是在这样的目录下创建和使用的。
+      const oldCatalog = catalog.filter(
+        (tool) => tool.scope !== "jobs:execute",
+      );
+      serve(oldCatalog);
+      render(<McpPanel />);
+      fireEvent.click(screen.getByRole("button", { name: "Access keys" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+      const before = await screen.findByRole("dialog");
+      expect(within(before).queryByText("cloudssh_jobs_execute")).toBeNull();
+      expect(within(before).queryByText("cloudssh_jobs_status")).toBeNull();
+      fireEvent.click(within(before).getByRole("button", { name: "Cancel" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+      // 2. 新工具带着它的范围进入目录；3. 重新加载管理端编辑数据。
+      serve(catalog);
+      const catalogLoads = () =>
+        http.get.mock.calls.filter(([url]) => String(url).endsWith("catalog"))
+          .length;
+      const loaded = catalogLoads();
+      fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+      await waitFor(() => expect(catalogLoads()).toBeGreaterThan(loaded));
+
+      // 4. 勾选新工具并保存。
+      fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+      const dialog = await screen.findByRole("dialog");
+      const newTool = within(dialog).getByRole("checkbox", {
+        name: /cloudssh_jobs_execute/,
+      }) as HTMLInputElement;
+      expect(newTool.checked).toBe(false);
+      expect(within(dialog).getByText("Not granted")).toBeTruthy();
+      fireEvent.click(newTool);
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: "Save changes" }),
+      );
+      await waitFor(() =>
+        expect(http.patch).toHaveBeenCalledWith(
+          "/agent/admin/v1/mcp/tokens/k1",
+          {
+            tools: [
+              "cloudssh_sessions_list",
+              "cloudssh_sessions_status",
+              "cloudssh_jobs_execute",
+            ],
+          },
+        ),
+      );
+      // 5. 界面与请求都不出现明文、哈希或盐。
+      expect(dialog.textContent).not.toMatch(
+        /cssh_[A-Za-z0-9_-]{20,}|tokenHash|tokenSalt/,
+      );
+      expect(JSON.stringify(http.patch.mock.calls)).not.toMatch(
+        /cssh_[A-Za-z0-9_-]{20,}|hash|salt/i,
+      );
+    });
   });
   describe("instance admin view of other-account keys", () => {
     const past = "2020-01-02T03:04:05.000Z";
