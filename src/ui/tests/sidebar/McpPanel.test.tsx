@@ -347,10 +347,10 @@ describe("MCP management", () => {
       owner: { userId: "u", username: "me", isCurrentUser: true },
     };
 
-    function serve() {
+    function serve(tools = catalog) {
       http.get.mockImplementation(async (url: string) => ({
         data: url.endsWith("catalog")
-          ? { tools: catalog }
+          ? { tools }
           : url.endsWith("history")
             ? { records: [], total: 0 }
             : {
@@ -475,6 +475,63 @@ describe("MCP management", () => {
         await within(screen.getByRole("dialog")).findByText("scopes 无效"),
       ).toBeTruthy();
       expect(screen.getAllByText("scopes 无效")).toHaveLength(1);
+    });
+
+    it("offers a tool that only exists in the catalog after the key was created", async () => {
+      // 1. 旧目录还没有 jobs 工具，密钥就是在这样的目录下创建和使用的。
+      const oldCatalog = catalog.filter(
+        (tool) => tool.scope !== "jobs:execute",
+      );
+      serve(oldCatalog);
+      render(<McpPanel />);
+      fireEvent.click(screen.getByRole("button", { name: "Access keys" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+      const before = await screen.findByRole("dialog");
+      expect(within(before).queryByText("cloudssh_jobs_execute")).toBeNull();
+      expect(within(before).queryByText("cloudssh_jobs_status")).toBeNull();
+      fireEvent.click(within(before).getByRole("button", { name: "Cancel" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+      // 2. 新工具带着它的范围进入目录；3. 重新加载管理端编辑数据。
+      serve(catalog);
+      const catalogLoads = () =>
+        http.get.mock.calls.filter(([url]) => String(url).endsWith("catalog"))
+          .length;
+      const loaded = catalogLoads();
+      fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+      await waitFor(() => expect(catalogLoads()).toBeGreaterThan(loaded));
+
+      // 4. 勾选新工具并保存。
+      fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+      const dialog = await screen.findByRole("dialog");
+      const newTool = within(dialog).getByRole("checkbox", {
+        name: /cloudssh_jobs_execute/,
+      }) as HTMLInputElement;
+      expect(newTool.checked).toBe(false);
+      expect(within(dialog).getByText("Not granted")).toBeTruthy();
+      fireEvent.click(newTool);
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: "Save changes" }),
+      );
+      await waitFor(() =>
+        expect(http.patch).toHaveBeenCalledWith(
+          "/agent/admin/v1/mcp/tokens/k1",
+          {
+            tools: [
+              "cloudssh_sessions_list",
+              "cloudssh_sessions_status",
+              "cloudssh_jobs_execute",
+            ],
+          },
+        ),
+      );
+      // 5. 界面与请求都不出现明文、哈希或盐。
+      expect(dialog.textContent).not.toMatch(
+        /cssh_[A-Za-z0-9_-]{20,}|tokenHash|tokenSalt/,
+      );
+      expect(JSON.stringify(http.patch.mock.calls)).not.toMatch(
+        /cssh_[A-Za-z0-9_-]{20,}|hash|salt/i,
+      );
     });
   });
   describe("instance admin view of other-account keys", () => {

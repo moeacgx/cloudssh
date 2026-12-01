@@ -4,13 +4,17 @@ import type { Server } from "node:http";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AuthenticatedRequest } from "../../types/index.js";
 import { ensureControlPlaneSchema } from "../control-plane/schema-migration.js";
-import { AgentTokenAdminRepository } from "./token-admin.js";
+import {
+  AgentTokenAdminRepository,
+  createAgentTokenAdminRouter,
+} from "./token-admin.js";
 import {
   createAgentAuthMiddleware,
   SqliteAgentCredentialStore,
 } from "./auth.js";
 import { createMcpAdminRouter, McpHistory } from "./mcp-admin.js";
-import type { McpServices } from "./mcp-tools.js";
+import { mcpToolCatalog, type McpServices } from "./mcp-tools.js";
+import type { AgentPrincipal } from "./types.js";
 import { createMcpRouter } from "./mcp.js";
 import { AgentSecurityStore } from "./security-store.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -699,5 +703,170 @@ describe("MCP key and history management", () => {
         ).name,
       ).toBe("By admin");
     });
+  });
+
+  it("grants a tool that only entered the catalog after the key was created", async () => {
+    const catalogPrincipal: AgentPrincipal = {
+      principalId: "catalog",
+      serviceAccountId: "",
+      projectId: "",
+      name: "",
+      scopes: [],
+      serverIds: [],
+      maxConcurrentSessions: 1,
+    };
+    const fullCatalog = mcpToolCatalog({} as McpServices, catalogPrincipal);
+    // 1. 旧目录里还没有 jobs 工具，密钥就是在这样的目录下创建的。
+    let catalog = fullCatalog.filter((tool) => tool.scope !== "jobs:execute");
+    expect(catalog.map((tool) => tool.name)).not.toContain(
+      "cloudssh_jobs_execute",
+    );
+    const security = new AgentSecurityStore(":memory:");
+    const history = security.createMcpHistory(sqlite);
+    const credentials = new SqliteAgentCredentialStore(
+      sqlite,
+      undefined,
+      async () => ["p1", "p2"],
+    );
+    const app = express();
+    app.use(express.json());
+    app.use(
+      "/admin",
+      createAgentTokenAdminRouter(
+        {
+          sqlite,
+          authenticate: (req, _res, next) => {
+            Object.assign(req as AuthenticatedRequest, {
+              userId: "owner",
+              sessionId: "session",
+              mfaVerifiedAt: Math.floor(Date.now() / 1000),
+            });
+            next();
+          },
+          listManageableProjects: async () => [
+            { id: "p1", name: "One" },
+            { id: "p2", name: "Two" },
+          ],
+          isInstanceAdmin: async () => false,
+        },
+        { toolCatalog: () => catalog },
+      ),
+    );
+    app.use(
+      "/mcp",
+      createMcpRouter(
+        {} as McpServices,
+        createAgentAuthMiddleware(credentials),
+        (entry) => history.record(entry),
+      ),
+    );
+    let base = "";
+    try {
+      await new Promise<void>((resolve) => {
+        server = app.listen(0, "127.0.0.1", resolve);
+      });
+      const address = server!.address();
+      if (!address || typeof address === "string")
+        throw new Error("No listen address");
+      base = `http://127.0.0.1:${address.port}`;
+      const created = (await (
+        await fetch(`${base}/admin/tokens`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: "Old catalog key",
+            projectIds: ["p1", "p2"],
+            scopes: ["sessions:read"],
+            accessMode: "selected",
+            maxConcurrentSessions: 1,
+            expiresAt: null,
+          }),
+        })
+      ).json()) as { token: { id: string; token: string } };
+      const key = created.token;
+      const listed = async () => {
+        const client = new Client({ name: "new-tool", version: "1.0" });
+        try {
+          await client.connect(
+            new StreamableHTTPClientTransport(new URL(`${base}/mcp`), {
+              requestInit: {
+                headers: { Authorization: `Bearer ${key.token}` },
+              },
+            }),
+          );
+          return (await client.listTools()).tools.map((tool) => tool.name);
+        } finally {
+          await client.close();
+        }
+      };
+      expect(await listed()).not.toContain("cloudssh_jobs_execute");
+      const before = sqlite
+        .prepare(
+          `SELECT token_hash, token_salt, token_prefix, is_active, revoked_at,
+                  project_id, service_account_id, created_by_user_id, created_at
+             FROM agent_access_tokens WHERE id = ?`,
+        )
+        .get(key.id);
+      // 保存前 token_hash/salt 只是比对基准，不能出现在任何响应里。
+
+      // 2. 新工具带着它的范围进入目录；3. 重新加载管理端编辑数据。
+      catalog = fullCatalog;
+      const reloaded = (await (await fetch(`${base}/admin/tokens`)).json()) as {
+        tokens: Array<{ id: string; scopes: string[] }>;
+      };
+      expect(reloaded.tokens[0]).toMatchObject({
+        id: key.id,
+        scopes: ["sessions:read"],
+      });
+      expect(catalog).toContainEqual(
+        expect.objectContaining({
+          name: "cloudssh_jobs_execute",
+          scope: "jobs:execute",
+        }),
+      );
+
+      // 4. 勾选新工具并保存，只按工具名提交。
+      const response = await fetch(`${base}/admin/tokens/${key.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          tools: ["cloudssh_sessions_list", "cloudssh_jobs_execute"],
+        }),
+      });
+      expect(response.status).toBe(200);
+      const body = await response.json();
+      expect([...body.token.scopes].sort()).toEqual([
+        "jobs:execute",
+        "sessions:read",
+      ]);
+
+      // 5. 原密钥字段不变，明文仍能认证，新工具开始出现在 tools/list。
+      expect(
+        sqlite
+          .prepare(
+            `SELECT token_hash, token_salt, token_prefix, is_active,
+                    revoked_at, project_id, service_account_id,
+                    created_by_user_id, created_at
+               FROM agent_access_tokens WHERE id = ?`,
+          )
+          .get(key.id),
+      ).toEqual(before);
+      const after = await listed();
+      expect(after).toContain("cloudssh_jobs_execute");
+      expect(after).toContain("cloudssh_sessions_list");
+      const serialized =
+        JSON.stringify(body) +
+        JSON.stringify(reloaded) +
+        JSON.stringify(catalog);
+      for (const secret of [
+        key.token,
+        (before as { token_hash: string }).token_hash,
+        (before as { token_salt: string }).token_salt,
+      ]) {
+        expect(serialized).not.toContain(secret);
+      }
+    } finally {
+      security.close();
+    }
   });
 });
