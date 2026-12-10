@@ -208,45 +208,30 @@ describe("Agent Token 项目授权迁移", () => {
   it("旧 Token 即使曾配置 all 模式也不会在再次迁移后恢复", async () => {
     const sqlite = createLegacyDatabase();
     databases.push(sqlite);
-    ensureControlPlaneSchema(sqlite);
     sqlite.exec(`
-      UPDATE agent_access_tokens
-         SET access_mode = 'all', created_by_user_id = 'creator'
-       WHERE id = 'legacy-token';
-      INSERT INTO ssh_data (
-        id, user_id, name, ip, port, username, auth_type
-      ) VALUES
-        (1, 'creator', 'Legacy host', '10.0.0.1', 22, 'root', 'none'),
-        (2, 'creator', 'New host', '10.0.0.2', 22, 'root', 'none');
-      INSERT INTO project_hosts (id, project_id, host_id, added_by) VALUES
-        (11, 'legacy-project', 1, 'creator'),
-        (22, 'new-project', 2, 'creator');
+      ALTER TABLE agent_access_tokens ADD COLUMN access_mode TEXT NOT NULL DEFAULT 'all';
     `);
+
+    const selectState = sqlite.prepare(
+      `SELECT is_active AS isActive, revoked_at AS revokedAt
+         FROM agent_access_tokens WHERE id = 'legacy-token'`,
+    );
+    expect(selectState.get()).toEqual({ isActive: 1, revokedAt: null });
+    ensureControlPlaneSchema(sqlite);
+    const revokedState = selectState.get();
+    expect(revokedState).toEqual({
+      isActive: 0,
+      revokedAt: expect.any(String),
+    });
 
     const store = new SqliteAgentCredentialStore(
       sqlite,
       undefined,
       async () => ["legacy-project", "new-project"],
     );
-    expect(await store.findActiveByPrefix(TOKEN_PREFIX)).toEqual([]);
-
-    sqlite
-      .prepare(
-        `UPDATE agent_access_tokens
-            SET is_active = 1, revoked_at = NULL
-          WHERE id = 'legacy-token'`,
-      )
-      .run();
     ensureControlPlaneSchema(sqlite);
 
     expect(await store.findActiveByPrefix(TOKEN_PREFIX)).toEqual([]);
-    expect(
-      sqlite
-        .prepare(
-          `SELECT is_active AS isActive, revoked_at AS revokedAt
-             FROM agent_access_tokens WHERE id = 'legacy-token'`,
-        )
-        .get(),
-    ).toMatchObject({ isActive: 0, revokedAt: expect.any(String) });
+    expect(selectState.get()).toEqual(revokedState);
   });
 });
