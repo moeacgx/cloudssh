@@ -3,7 +3,11 @@ import crypto from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { AgentAuthenticatedRequest } from "./auth.js";
-import { createMcpTools, type McpServices } from "./mcp-tools.js";
+import {
+  createMcpTools,
+  isMcpToolAuthorized,
+  type McpServices,
+} from "./mcp-tools.js";
 import { isAdministrativeTransportAllowed } from "../utils/trust-loopback-proxy.js";
 import { isAgentApiError } from "./errors.js";
 import { apiLogger } from "../utils/logger.js";
@@ -52,8 +56,8 @@ export function createMcpRouter(
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
     });
-    const tools = createMcpTools(services, principal).filter(
-      (tool) => !tool.scope || principal.scopes.includes(tool.scope),
+    const tools = createMcpTools(services, principal).filter((tool) =>
+      isMcpToolAuthorized(principal, tool),
     );
     for (const tool of tools) {
       server.registerTool(

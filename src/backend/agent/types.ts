@@ -78,6 +78,7 @@ export interface AgentAttachment {
   mode: "read-only" | "read-write";
   attachedAt: string;
   lastSeenAt: string;
+  writeLeaseTtlMs?: number;
 }
 
 export interface AgentSessionRecord {

@@ -279,6 +279,36 @@ function invokeFileOperation(
 }
 
 describe("Agent SFTP 文件服务", () => {
+  it.each([
+    [2, 404, "FILE_PATH_NOT_FOUND"],
+    ["ENOENT", 404, "FILE_PATH_NOT_FOUND"],
+    [3, 403, "FILE_PERMISSION_DENIED"],
+    ["EACCES", 403, "FILE_PERMISSION_DENIED"],
+  ])(
+    "目录打开失败时将 SFTP 错误 %s 映射为固定错误",
+    async (code, status, errorCode) => {
+      const sftp = fakeSftp();
+      const remotePath = "/private/missing";
+      vi.mocked(sftp.opendir).mockImplementation((_path, callback) =>
+        callback(
+          Object.assign(new Error(`remote detail: ${remotePath}`), { code }),
+          undefined as never,
+        ),
+      );
+      const service = new PlatformAgentFileService(
+        {
+          fileRequestProof,
+          withSftp: async (_project, _server, operation) =>
+            operation(sftp, activeSignal),
+        },
+        new MemoryAgentStateStore(),
+      );
+      const result = service.list(principal(["files:read"]), "42", remotePath);
+      await expect(result).rejects.toMatchObject({ status, code: errorCode });
+      await expect(result).rejects.not.toThrow(remotePath);
+    },
+  );
+
   it("按 files:read 列出和读取文件，且不允许写操作", async () => {
     const sftp = fakeSftp();
     const connector = {
@@ -1540,9 +1570,19 @@ describe("Agent SFTP 文件服务", () => {
     await vi.waitFor(() => expect(connector.withSftp).toHaveBeenCalledTimes(2));
 
     const limitedSuffix = `limited-${operation}`;
-    await expect(
-      invokeFileOperation(service, actor, operation, limitedSuffix),
-    ).rejects.toMatchObject({ code: "FILE_OPERATION_CONCURRENCY_EXCEEDED" });
+    await Promise.all([
+      expect(
+        invokeFileOperation(service, actor, operation, limitedSuffix),
+      ).rejects.toMatchObject({
+        code: "FILE_OPERATION_CONCURRENCY_EXCEEDED",
+        status: 429,
+      }),
+      expect(service.read(actor, "42", "/tmp/fourth")).rejects.toMatchObject({
+        code: "FILE_OPERATION_CONCURRENCY_EXCEEDED",
+        status: 429,
+      }),
+    ]);
+    expect(connector.withSftp).toHaveBeenCalledTimes(2);
 
     release();
     await expect(Promise.all([first, second])).resolves.toHaveLength(2);

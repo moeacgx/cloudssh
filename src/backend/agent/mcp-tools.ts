@@ -2,6 +2,8 @@ import { z } from "zod";
 import type { AgentRouterDependencies } from "./routes.js";
 import type { AgentPrincipal, AgentScope } from "./types.js";
 import { AgentApiError } from "./errors.js";
+import { MCP_WRITE_LEASE_TTL_MS } from "./broker.js";
+import { AGENT_FILE_LIMITS } from "./files.js";
 import { McpFileTransfers, MCP_FILE_LIMITS } from "./mcp-files.js";
 
 export type McpServices = Pick<
@@ -18,8 +20,17 @@ const write = {
 const server = { serverId: id };
 const session = { sessionId: id };
 const file = { ...server, path };
+const jobsScope = "jobs:execute";
+const fileReadRetry = `File operations share ${AGENT_FILE_LIMITS.maxConcurrentFileOperationsPerPrincipal} slots per principal and ${AGENT_FILE_LIMITS.maxConcurrentFileOperations} per service. On FILE_OPERATION_CONCURRENCY_EXCEEDED, wait for pending requests to finish, then retry the rejected read with the same arguments. Use sequential calls if the service is busy.`;
 interface McpOperationObserver {
   onCommitted?: () => void;
+}
+
+export function isMcpToolAuthorized(
+  principal: AgentPrincipal,
+  tool: { scope: AgentScope | null },
+) {
+  return !tool.scope || principal.scopes.includes(tool.scope);
 }
 
 export function createMcpTools(
@@ -113,7 +124,11 @@ export function createMcpTools(
         scopes: principal.scopes,
         rules: [
           "Writes require request_id; retry with the same ID and arguments.",
-          "Commands are asynchronous: poll cloudssh_jobs_status for exit code and output.",
+          ...(isMcpToolAuthorized(principal, { scope: jobsScope })
+            ? [
+                "For standalone commands, call cloudssh_jobs_execute with a request_id and poll cloudssh_jobs_status with the returned job ID for stdout, stderr and exit code. Reuse the same request_id and arguments if submission must be retried.",
+              ]
+            : []),
           "Never request existing SSH credentials. Audit stores metadata only.",
         ],
       }),
@@ -128,7 +143,7 @@ export function createMcpTools(
     tool(
       "cloudssh_jobs_execute",
       "Execute a remote command asynchronously; poll the returned job ID.",
-      "jobs:execute",
+      jobsScope,
       {
         ...server,
         ...write,
@@ -143,21 +158,21 @@ export function createMcpTools(
     tool(
       "cloudssh_jobs_list",
       "List this key's command jobs.",
-      "jobs:execute",
+      jobsScope,
       {},
       async () => ({ jobs: await services.jobs.list(principal) }),
     ),
     tool(
       "cloudssh_jobs_status",
       "Get command state, stdout, stderr and exit code.",
-      "jobs:execute",
+      jobsScope,
       { jobId: id },
       async (a) => ({ job: await services.jobs.status(principal, a.jobId) }),
     ),
     tool(
       "cloudssh_jobs_cancel",
       "Cancel a command job.",
-      "jobs:execute",
+      jobsScope,
       { jobId: id, ...write },
       async (a) => ({ job: await services.jobs.cancel(principal, a.jobId) }),
       true,
@@ -197,13 +212,22 @@ export function createMcpTools(
     ),
     tool(
       "cloudssh_sessions_attach",
-      "Attach to a session; read-write returns a lease required for input.",
+      "Attach to a session. Read-write requires sessions:write and returns a lease for terminal input (default 5 minutes). Accepted new input renews a lease that is still active when the result is saved. If it expires, explicitly attach again with a new request_id. Set takeover=true only to replace the current writer intentionally.",
       "sessions:read",
       {
         ...session,
         ...write,
         mode: z.enum(["read-only", "read-write"]).default("read-only"),
         takeover: z.boolean().default(false),
+        leaseTtlMs: z
+          .number()
+          .int()
+          .min(MCP_WRITE_LEASE_TTL_MS.min)
+          .max(MCP_WRITE_LEASE_TTL_MS.max)
+          .optional()
+          .describe(
+            "Read-write only. Lease duration in milliseconds (30000 to 300000, default 300000).",
+          ),
       },
       async (a) =>
         services.sessions.attach(
@@ -212,6 +236,7 @@ export function createMcpTools(
           a.mode,
           a.takeover,
           a.request_id,
+          { ttlMs: a.leaseTtlMs },
         ),
       true,
     ),
@@ -236,7 +261,7 @@ export function createMcpTools(
     ),
     tool(
       "cloudssh_sessions_write",
-      "Send terminal input using the attachment and write lease.",
+      "Send terminal input using the attachment and an active write lease. Reads and status checks do not renew the lease.",
       "sessions:write",
       {
         ...session,
@@ -268,14 +293,14 @@ export function createMcpTools(
     ),
     tool(
       "cloudssh_files_list",
-      "List a remote directory.",
+      `List a remote directory. ${fileReadRetry}`,
       "files:read",
       { ...server, path: path.default(".") },
       async (a) => files().list(principal, a.serverId, a.path),
     ),
     tool(
       "cloudssh_files_read",
-      "Read a bounded UTF-8 remote file; inspect truncated in the result.",
+      `Read a bounded UTF-8 remote file; inspect truncated in the result. ${fileReadRetry}`,
       "files:read",
       file,
       async (a) => files().read(principal, a.serverId, a.path),

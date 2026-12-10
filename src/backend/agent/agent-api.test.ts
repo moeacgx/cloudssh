@@ -1667,6 +1667,7 @@ describe("Agent API", () => {
   let driver: TestSessionDriver;
   let credential: AgentTokenRecord;
   let committedAuditPaths: string[];
+  let dispatchedAuditPaths: string[];
   let provisioning: AgentProvisioningService;
   let files: AgentFileService;
   let nonUploadOctetBody: unknown;
@@ -1676,6 +1677,7 @@ describe("Agent API", () => {
     driver = new TestSessionDriver();
     credential = await tokenRecord();
     committedAuditPaths = [];
+    dispatchedAuditPaths = [];
     nonUploadOctetBody = undefined;
     provisioning = {
       listProjects: vi.fn(async () => [
@@ -1871,6 +1873,9 @@ describe("Agent API", () => {
         ) {
           if (stage === "result" && req.agentOperationCommitted) {
             committedAuditPaths.push(req.path);
+          }
+          if (stage === "result" && req.agentOperationDispatched) {
+            dispatchedAuditPaths.push(req.path);
           }
         },
       },
@@ -2645,6 +2650,29 @@ describe("Agent API", () => {
       stdout: "uname -a\n",
       exitCode: 0,
     });
+  });
+
+  it("写入已下发但结果保存失败时，REST 审计保留下发标记", async () => {
+    vi.spyOn(AgentSessionBroker.prototype, "write").mockRejectedValueOnce(
+      new AgentApiError(
+        503,
+        "WRITE_DISPATCHED_STATE_UNAVAILABLE",
+        "结果不可用",
+      ),
+    );
+    const path = "/sessions/test-session/write";
+    const response = await request(path, {
+      method: "POST",
+      headers: { "idempotency-key": "audit-write-state-unavailable" },
+      body: JSON.stringify({
+        attachmentId: "attachment",
+        leaseId: "lease",
+        data: "test",
+      }),
+    });
+    expect(response.status).toBe(503);
+    await vi.waitFor(() => expect(dispatchedAuditPaths).toContain(path));
+    expect(committedAuditPaths).not.toContain(path);
   });
 
   it("所有成功副作用都在结果审计前标记为已提交", async () => {

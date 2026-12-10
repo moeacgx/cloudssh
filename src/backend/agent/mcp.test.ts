@@ -2,7 +2,8 @@ import type { Server } from "node:http";
 import { createHash, randomBytes } from "node:crypto";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import type { AgentFileService } from "./files.js";
+import type { SFTPWrapper } from "ssh2";
+import { PlatformAgentFileService, type AgentFileService } from "./files.js";
 import { McpFileTransfers, MCP_FILE_LIMITS } from "./mcp-files.js";
 import express from "express";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -18,6 +19,8 @@ import {
 import type { AgentPrincipal } from "./types.js";
 import { AgentApiError } from "./errors.js";
 import { AgentSessionBroker } from "./broker.js";
+import { AgentJobManager } from "./jobs.js";
+import type { AgentSessionRecorder } from "./recording.js";
 import { MemoryAgentStateStore } from "./store.js";
 import { UnavailableSessionDriver } from "./drivers.js";
 
@@ -43,12 +46,16 @@ const services = {
 let server: Server | undefined;
 let client: Client | undefined;
 const transferManagers: McpFileTransfers[] = [];
-afterEach(async () => {
+async function closeMcpConnection() {
   await client?.close();
   client = undefined;
   if (server)
     await new Promise<void>((resolve) => server!.close(() => resolve()));
   server = undefined;
+}
+afterEach(async () => {
+  vi.useRealTimers();
+  await closeMcpConnection();
   for (const manager of transferManagers.splice(0)) await manager.close();
   vi.clearAllMocks();
   createJob.mockReset().mockResolvedValue({
@@ -89,20 +96,96 @@ async function start(
       },
     ),
   );
-  await new Promise<void>((resolve) => {
-    server = app.listen(0, "127.0.0.1", resolve);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await new Promise<void>((resolve) => {
+      server = app.listen(0, "127.0.0.1", resolve);
+    });
+    const address = server!.address();
+    if (!address || typeof address === "string")
+      throw new Error("No listen address");
+    const url = new URL(`http://127.0.0.1:${address.port}/agent/mcp`);
+    client = new Client({ name: "test", version: "1.0.0" });
+    try {
+      await client.connect(
+        new StreamableHTTPClientTransport(url, {
+          requestInit: { headers: { Authorization: `Bearer ${token}` } },
+        }),
+      );
+      return { token, store, audit, url, client };
+    } catch (error) {
+      // Windows 分配的临时端口可能落入 Fetch 的限制范围。
+      if (
+        !(error instanceof TypeError) ||
+        !(error.cause instanceof Error) ||
+        error.cause.message !== "bad port"
+      )
+        throw error;
+      await closeMcpConnection();
+    }
+  }
+  throw new Error("无法为 MCP 测试分配 Fetch 可用的回环端口");
+}
+
+async function setupWriteLease() {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const now = Date.now();
+  const driver = new UnavailableSessionDriver();
+  vi.spyOn(driver, "create").mockResolvedValue({
+    runtimeId: "runtime",
+    runtimeMode: "platform",
   });
-  const address = server!.address();
-  if (!address || typeof address === "string")
-    throw new Error("No listen address");
-  const url = new URL(`http://127.0.0.1:${address.port}/agent/mcp`);
-  client = new Client({ name: "test", version: "1.0.0" });
-  await client.connect(
-    new StreamableHTTPClientTransport(url, {
-      requestInit: { headers: { Authorization: `Bearer ${token}` } },
-    }),
+  const driverWrite = vi.spyOn(driver, "write").mockResolvedValue();
+  const recorder = {
+    start: vi.fn(async () => undefined),
+    recordInput: vi
+      .fn<AgentSessionRecorder["recordInput"]>()
+      .mockResolvedValue(undefined),
+    recordOutput: vi.fn(async () => undefined),
+    end: vi.fn(async () => undefined),
+  };
+  const state = new MemoryAgentStateStore();
+  const sessions = new AgentSessionBroker(state, driver, undefined, recorder);
+  const actor: AgentPrincipal = {
+    ...principal,
+    scopes: ["sessions:create", "sessions:read", "sessions:write"],
+  };
+  const other = { ...actor, principalId: "key-2" };
+  const session = await sessions.create(
+    actor,
+    {
+      serverId: "server-1",
+      cols: 120,
+      rows: 30,
+      pinned: false,
+    },
+    "create-write-session",
   );
-  return { token, store, audit, url, client };
+  const attach = (writer = actor, takeover = false) =>
+    sessions.attach(writer, session.id, "read-write", takeover, "attach", {});
+  const attached = await attach();
+  const write = (requestId: string, writer = actor, data = "input") =>
+    sessions.write(
+      writer,
+      session.id,
+      attached.attachmentId,
+      attached.lease!.id,
+      data,
+      requestId,
+    );
+  const lease = async () =>
+    (await sessions.status(actor, session.id)).writeLease;
+  return {
+    now,
+    attach,
+    attached,
+    actor,
+    other,
+    write,
+    lease,
+    recorder,
+    driverWrite,
+    state,
+  };
 }
 
 describe("CloudSSH HTTP MCP", () => {
@@ -363,6 +446,83 @@ describe("CloudSSH HTTP MCP", () => {
     ]);
     expect(JSON.stringify(audit)).not.toContain("private-command");
   });
+
+  it("上下文只推荐当前令牌可发现的 Jobs 工具", async () => {
+    const { client, store } = await start();
+    const context = () => client.callTool({ name: "cloudssh_context" });
+    expect(JSON.stringify(await context())).toContain("cloudssh_jobs_execute");
+    expect(JSON.stringify(await context())).toContain("cloudssh_jobs_status");
+
+    store.records[0].scopes = ["sessions:read"];
+    const { tools } = await client.listTools();
+    expect(tools.some((tool) => tool.name.startsWith("cloudssh_jobs_"))).toBe(
+      false,
+    );
+    expect(JSON.stringify(await context())).not.toContain("cloudssh_jobs_");
+    expect(
+      (
+        await client.callTool({
+          name: "cloudssh_jobs_status",
+          arguments: {
+            jobId: "job-1",
+          },
+        })
+      ).isError,
+    ).toBe(true);
+  });
+
+  it("通过 Jobs 查询输出和退出码，相同请求只执行一次", async () => {
+    const run = vi.fn(async () => ({
+      stdout: "output",
+      stderr: "diagnostic",
+      exitCode: 3,
+    }));
+    const jobs = new AgentJobManager(new MemoryAgentStateStore(), { run });
+    try {
+      const { client } = await start(undefined, principal, {
+        ...services,
+        jobs,
+      });
+      const args = {
+        serverId: "server-1",
+        command: "mock command",
+        request_id: "retry-job",
+      };
+      const submit = (command = args.command) =>
+        client.callTool({
+          name: "cloudssh_jobs_execute",
+          arguments: { ...args, command },
+        });
+      const first = await submit();
+      expect(first.isError).not.toBe(true);
+      const { job } = JSON.parse((first.content as { text: string }[])[0].text);
+      const status = await client.callTool({
+        name: "cloudssh_jobs_status",
+        arguments: { jobId: job.id },
+      });
+      expect(
+        JSON.parse((status.content as { text: string }[])[0].text),
+      ).toMatchObject({
+        job: {
+          id: job.id,
+          state: "FAILED",
+          stdout: "output",
+          stderr: "diagnostic",
+          exitCode: 3,
+        },
+      });
+      const retry = await submit();
+      expect(
+        JSON.parse((retry.content as { text: string }[])[0].text),
+      ).toMatchObject({ job: { id: job.id } });
+      expect(JSON.stringify(await submit("changed"))).toContain(
+        "IDEMPOTENCY_CONFLICT",
+      );
+      expect(run).toHaveBeenCalledTimes(1);
+    } finally {
+      await jobs.shutdown();
+    }
+  });
   it("rejects missing request IDs and inaccessible tools without running commands", async () => {
     const { client } = await start();
     expect(
@@ -569,6 +729,494 @@ describe("CloudSSH HTTP MCP", () => {
       operationDispatched: false,
     });
   });
+
+  it("MCP 写租约在模型间隔三分钟后仍有效，读取与状态查询不会续写租约", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const now = Date.now();
+    const state = new MemoryAgentStateStore();
+    const driver = new UnavailableSessionDriver();
+    vi.spyOn(driver, "create").mockResolvedValue({
+      runtimeId: "runtime",
+      runtimeMode: "platform",
+    });
+    const write = vi.spyOn(driver, "write").mockResolvedValue();
+    const sessions = new AgentSessionBroker(state, driver);
+    const actor: AgentPrincipal = {
+      ...principal,
+      scopes: ["sessions:create", "sessions:read", "sessions:write"],
+    };
+    const session = await sessions.create(
+      actor,
+      { serverId: "server-1", cols: 120, rows: 30, pinned: false },
+      "create-lease-session",
+    );
+    const { client, store } = await start(undefined, actor, {
+      ...services,
+      sessions,
+    });
+    const attachArgs = {
+      sessionId: session.id,
+      mode: "read-write",
+      takeover: true,
+      request_id: "attach",
+    };
+    const attach = () =>
+      client.callTool({
+        name: "cloudssh_sessions_attach",
+        arguments: attachArgs,
+      });
+    const result = await attach();
+    expect(result.isError).not.toBe(true);
+    const { attachmentId, lease } = JSON.parse(
+      (result.content as { text: string }[])[0].text,
+    );
+    const sendInput = (request_id: string) =>
+      client.callTool({
+        name: "cloudssh_sessions_write",
+        arguments: {
+          sessionId: session.id,
+          attachmentId,
+          leaseId: lease.id,
+          data: "input",
+          request_id,
+        },
+      });
+
+    vi.setSystemTime(now + 180_000);
+    await sessions.cleanupExpiredSessions();
+    expect((await sendInput("first")).isError).not.toBe(true);
+    vi.setSystemTime(now + 360_000);
+    await sessions.cleanupExpiredSessions();
+    expect((await sendInput("second")).isError).not.toBe(true);
+
+    vi.setSystemTime(now + 600_000);
+    store.records[0].scopes = ["sessions:read"];
+    expect(
+      (
+        await client.callTool({
+          name: "cloudssh_sessions_read",
+          arguments: { sessionId: session.id, attachmentId },
+        })
+      ).isError,
+    ).not.toBe(true);
+    expect(
+      (
+        await client.callTool({
+          name: "cloudssh_sessions_status",
+          arguments: { sessionId: session.id },
+        })
+      ).isError,
+    ).not.toBe(true);
+    expect(JSON.stringify(await attach())).toContain("SCOPE_DENIED");
+    expect((await sendInput("scope-revoked")).isError).toBe(true);
+
+    store.records[0].scopes = actor.scopes;
+    vi.setSystemTime(now + 660_000);
+    expect(JSON.stringify(await sendInput("expired"))).toContain(
+      "WRITE_LEASE_INVALID",
+    );
+    expect(JSON.stringify(await attach())).toContain(
+      "ATTACHMENT_OUTCOME_EXPIRED",
+    );
+    expect(Date.parse(lease.expiresAt) - now).toBe(300_000);
+    expect(write).toHaveBeenCalledTimes(2);
+  });
+
+  it("普通附着保留 30 秒租约且重放不会复活旧租约", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const now = Date.now();
+    const driver = new UnavailableSessionDriver();
+    vi.spyOn(driver, "create").mockResolvedValue({
+      runtimeId: "runtime",
+      runtimeMode: "platform",
+    });
+    const sessions = new AgentSessionBroker(
+      new MemoryAgentStateStore(),
+      driver,
+    );
+    const actor: AgentPrincipal = {
+      ...principal,
+      scopes: ["sessions:create", "sessions:read", "sessions:write"],
+    };
+    const session = await sessions.create(
+      actor,
+      { serverId: "server-1", cols: 120, rows: 30, pinned: false },
+      "create-ordinary-session",
+    );
+    const attach = () =>
+      sessions.attach(
+        actor,
+        session.id,
+        "read-write",
+        false,
+        "ordinary-attach",
+      );
+    const attached = await attach();
+    expect(Date.parse(attached.lease!.expiresAt) - now).toBe(30_000);
+    vi.setSystemTime(now + 30_000);
+    await expect(attach()).rejects.toMatchObject({
+      code: "ATTACHMENT_OUTCOME_EXPIRED",
+    });
+  });
+
+  it("有效期内重放读写附着只返回当前租约，原有到期时间不变", async () => {
+    const { now, attach, attached, other } = await setupWriteLease();
+    vi.setSystemTime(now + 240_000);
+    await expect(attach()).resolves.toEqual(attached);
+    await expect(attach(other)).rejects.toMatchObject({
+      code: "WRITE_LEASE_HELD",
+    });
+    vi.setSystemTime(now + 300_000);
+    await expect(attach()).rejects.toMatchObject({
+      code: "ATTACHMENT_OUTCOME_EXPIRED",
+    });
+    await expect(attach(other)).resolves.toMatchObject({ mode: "read-write" });
+  });
+
+  it("录像失败的写入可用原请求重试，并且只有成功写入才续期", async () => {
+    const { now, actor, other, write, lease, recorder, driverWrite } =
+      await setupWriteLease();
+    vi.setSystemTime(now + 240_000);
+    await expect(write("first")).resolves.toEqual({
+      accepted: true,
+      duplicate: false,
+    });
+    expect(Date.parse((await lease())!.expiresAt) - now).toBe(540_000);
+    vi.setSystemTime(now + 480_000);
+    recorder.recordInput.mockRejectedValueOnce(new Error("recording failed"));
+    await expect(write("retry")).rejects.toMatchObject({
+      code: "WRITE_NOT_DISPATCHED",
+    });
+    expect(driverWrite).toHaveBeenCalledTimes(1);
+    expect(Date.parse((await lease())!.expiresAt) - now).toBe(540_000);
+    await expect(write("retry", actor, "different")).rejects.toMatchObject({
+      code: "IDEMPOTENCY_CONFLICT",
+    });
+    await expect(write("retry", other)).rejects.toMatchObject({
+      code: "WRITE_LEASE_INVALID",
+    });
+    await expect(write("retry")).resolves.toEqual({
+      accepted: true,
+      duplicate: false,
+    });
+    expect(Date.parse((await lease())!.expiresAt) - now).toBe(780_000);
+    vi.setSystemTime(now + 600_000);
+    await expect(write("retry")).resolves.toEqual({
+      accepted: true,
+      duplicate: true,
+    });
+    expect(Date.parse((await lease())!.expiresAt) - now).toBe(780_000);
+    expect(driverWrite).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["到期", "接管"])(
+    "未下发的同键写入在租约%s后仍被拒绝",
+    async (invalidate) => {
+      const { now, attach, actor, other, write, recorder, driverWrite } =
+        await setupWriteLease();
+      vi.setSystemTime(now + 240_000);
+      recorder.recordInput.mockRejectedValueOnce(new Error("recording failed"));
+      await expect(write("retry")).rejects.toMatchObject({
+        code: "WRITE_NOT_DISPATCHED",
+      });
+      if (invalidate === "接管") {
+        await attach(other, true);
+        await expect(attach(actor)).rejects.toMatchObject({
+          code: "ATTACHMENT_OUTCOME_EXPIRED",
+        });
+      } else {
+        vi.setSystemTime(now + 300_000);
+      }
+      await expect(write("retry")).rejects.toMatchObject({
+        code: "WRITE_LEASE_INVALID",
+      });
+      expect(driverWrite).not.toHaveBeenCalled();
+    },
+  );
+
+  it("在必要录像期间租约到期时不会调用驱动或续期", async () => {
+    const { now, write, lease, recorder, driverWrite } =
+      await setupWriteLease();
+    vi.setSystemTime(now + 240_000);
+    recorder.recordInput.mockImplementationOnce(async () => {
+      vi.setSystemTime(now + 300_000);
+    });
+    await expect(write("expired")).rejects.toMatchObject({
+      code: "WRITE_LEASE_INVALID",
+    });
+    expect(driverWrite).not.toHaveBeenCalled();
+    expect(Date.parse((await lease())!.expiresAt) - now).toBe(300_000);
+  });
+
+  it("驱动失败时保持结果未知，同键重试不会再次调用驱动", async () => {
+    const { now, write, lease, driverWrite } = await setupWriteLease();
+    vi.setSystemTime(now + 240_000);
+    driverWrite.mockRejectedValueOnce(new Error("driver failed"));
+    await expect(write("unknown")).rejects.toMatchObject({
+      code: "WRITE_OUTCOME_UNKNOWN",
+    });
+    await expect(write("unknown")).rejects.toMatchObject({
+      code: "WRITE_OUTCOME_UNKNOWN",
+    });
+    expect(driverWrite).toHaveBeenCalledTimes(1);
+    expect(Date.parse((await lease())!.expiresAt) - now).toBe(300_000);
+  });
+
+  it("驱动成功返回时若租约已到期，回放结果不会恢复租约或重复写入", async () => {
+    const { now, write, lease, driverWrite } = await setupWriteLease();
+    vi.setSystemTime(now + 240_000);
+    driverWrite.mockImplementationOnce(async () => {
+      vi.setSystemTime(now + 300_000);
+    });
+    await expect(write("accepted")).resolves.toEqual({
+      accepted: true,
+      duplicate: false,
+    });
+    await expect(write("accepted")).resolves.toEqual({
+      accepted: true,
+      duplicate: true,
+    });
+    await expect(write("new")).rejects.toMatchObject({
+      code: "WRITE_LEASE_INVALID",
+    });
+    expect(driverWrite).toHaveBeenCalledTimes(1);
+    expect(Date.parse((await lease())!.expiresAt) - now).toBe(300_000);
+  });
+
+  it("驱动已经接受输入但结果持久化失败时，明确告知已下发且拦截重发", async () => {
+    const { now, write, driverWrite, state } = await setupWriteLease();
+    vi.setSystemTime(now + 240_000);
+    driverWrite.mockImplementationOnce(async () => {
+      vi.spyOn(state, "update").mockRejectedValueOnce(
+        new Error("result store failed"),
+      );
+    });
+    await expect(write("dispatched")).rejects.toMatchObject({
+      code: "WRITE_DISPATCHED_STATE_UNAVAILABLE",
+    });
+    await expect(write("dispatched")).rejects.toMatchObject({
+      code: "WRITE_OUTCOME_UNKNOWN",
+    });
+    expect(driverWrite).toHaveBeenCalledTimes(1);
+  });
+
+  it("录像永久不可用时保留录像错误，不提示继续同键重试", async () => {
+    const { write, recorder, driverWrite } = await setupWriteLease();
+    recorder.recordInput.mockRejectedValue(
+      new AgentApiError(
+        503,
+        "SESSION_RECORDING_UNAVAILABLE",
+        "团队会话录像不可用",
+      ),
+    );
+    await expect(write("recording-ended")).rejects.toMatchObject({
+      code: "SESSION_RECORDING_UNAVAILABLE",
+    });
+    expect(driverWrite).not.toHaveBeenCalled();
+  });
+
+  it("下发标记写入但同步失败后，原键仍可安全重试", async () => {
+    const { write, recorder, driverWrite, state } = await setupWriteLease();
+    const update = state.update.bind(state);
+    recorder.recordInput.mockImplementationOnce(async () => {
+      vi.spyOn(state, "update").mockImplementationOnce(async (mutator) => {
+        await update(mutator);
+        throw new Error("sync failed after sidecar update");
+      });
+    });
+    await expect(write("unsent")).rejects.toMatchObject({
+      code: "WRITE_NOT_DISPATCHED",
+    });
+    expect(driverWrite).not.toHaveBeenCalled();
+    await expect(write("unsent")).resolves.toEqual({
+      accepted: true,
+      duplicate: false,
+    });
+    expect(driverWrite).toHaveBeenCalledTimes(1);
+  });
+
+  it("下发前租约到期时，即使标记恢复失败也告知租约已失效", async () => {
+    const { now, write, recorder, driverWrite, state } =
+      await setupWriteLease();
+    const update = state.update.bind(state);
+    recorder.recordInput.mockImplementationOnce(async () => {
+      vi.spyOn(state, "update")
+        .mockImplementationOnce(async (mutator) => {
+          const result = await update(mutator);
+          vi.setSystemTime(now + 300_000);
+          return result;
+        })
+        .mockRejectedValueOnce(new Error("reset failed"));
+    });
+    await expect(write("expired-during-save")).rejects.toMatchObject({
+      code: "WRITE_LEASE_INVALID",
+    });
+    expect(driverWrite).not.toHaveBeenCalled();
+  });
+
+  it("长时间在途的写入记录在结果保存前保留，回放不会重复下发", async () => {
+    const { now, write, driverWrite } = await setupWriteLease();
+    driverWrite.mockImplementationOnce(async () => {
+      vi.setSystemTime(now + 8 * 24 * 60 * 60_000);
+    });
+    await expect(write("slow-driver")).resolves.toEqual({
+      accepted: true,
+      duplicate: false,
+    });
+    await expect(write("slow-driver")).resolves.toEqual({
+      accepted: true,
+      duplicate: true,
+    });
+    expect(driverWrite).toHaveBeenCalledTimes(1);
+  });
+
+  it("MCP 自定义租约仅对读写附着有效，校验归属、互斥、接管和解除附着", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const now = Date.now();
+    const driver = new UnavailableSessionDriver();
+    vi.spyOn(driver, "create").mockResolvedValue({
+      runtimeId: "runtime",
+      runtimeMode: "platform",
+    });
+    const write = vi.spyOn(driver, "write").mockResolvedValue();
+    const sessions = new AgentSessionBroker(
+      new MemoryAgentStateStore(),
+      driver,
+    );
+    const actor: AgentPrincipal = {
+      ...principal,
+      scopes: ["sessions:create", "sessions:read", "sessions:write"],
+    };
+    const session = await sessions.create(
+      actor,
+      { serverId: "server-1", cols: 120, rows: 30, pinned: false },
+      "create-isolated-lease",
+    );
+    const { client, store } = await start(undefined, actor, {
+      ...services,
+      sessions,
+    });
+    const attach = (
+      request_id: string,
+      overrides: Record<string, unknown> = {},
+    ) =>
+      client.callTool({
+        name: "cloudssh_sessions_attach",
+        arguments: {
+          sessionId: session.id,
+          mode: "read-write",
+          leaseTtlMs: 180_000,
+          request_id,
+          ...overrides,
+        },
+      });
+    expect((await attach("too-long", { leaseTtlMs: 300_001 })).isError).toBe(
+      true,
+    );
+    expect(
+      JSON.stringify(await attach("read-only", { mode: "read-only" })),
+    ).toContain("INVALID_WRITE_LEASE_TTL");
+    const attached = await attach("holder");
+    expect(attached.isError).not.toBe(true);
+    const { attachmentId, lease } = JSON.parse(
+      (attached.content as { text: string }[])[0].text,
+    );
+    expect(Date.parse(lease.expiresAt) - now).toBe(180_000);
+    expect(
+      JSON.stringify(await attach("holder", { leaseTtlMs: 240_000 })),
+    ).toContain("IDEMPOTENCY_CONFLICT");
+
+    const sendOldInput = (
+      request_id: string,
+      ids = { attachmentId, leaseId: lease.id },
+    ) =>
+      client.callTool({
+        name: "cloudssh_sessions_write",
+        arguments: { sessionId: session.id, ...ids, data: "input", request_id },
+      });
+    vi.setSystemTime(now + 120_000);
+    const other = { ...actor, principalId: "key-2" };
+    const firstPrincipalId = store.records[0].principalId;
+    store.records[0].principalId = other.principalId;
+    expect(JSON.stringify(await sendOldInput("wrong-principal"))).toContain(
+      "WRITE_LEASE_INVALID",
+    );
+    expect(JSON.stringify(await attach("in-use"))).toContain(
+      "WRITE_LEASE_HELD",
+    );
+    store.records[0].projectIds = ["other-project"];
+    expect(JSON.stringify(await sendOldInput("wrong-project"))).toContain(
+      "SESSION_NOT_FOUND",
+    );
+    store.records[0].projectIds = [actor.projectId];
+    const takeover = await attach("takeover", { takeover: true });
+    expect(takeover.isError).not.toBe(true);
+    const current = JSON.parse(
+      (takeover.content as { text: string }[])[0].text,
+    );
+
+    store.records[0].principalId = firstPrincipalId;
+    expect(JSON.stringify(await sendOldInput("taken-over"))).toContain(
+      "WRITE_LEASE_INVALID",
+    );
+    expect(JSON.stringify(await attach("holder"))).toContain(
+      "ATTACHMENT_OUTCOME_EXPIRED",
+    );
+
+    store.records[0].principalId = other.principalId;
+    await sessions.detach(other, session.id, current.attachmentId);
+    expect(
+      JSON.stringify(
+        await sendOldInput("detached", {
+          attachmentId: current.attachmentId,
+          leaseId: current.lease.id,
+        }),
+      ),
+    ).toContain("WRITE_LEASE_INVALID");
+    expect(
+      JSON.stringify(await attach("takeover", { takeover: true })),
+    ).toContain("ATTACHMENT_OUTCOME_EXPIRED");
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["ENOENT", "FILE_PATH_NOT_FOUND"],
+    ["EACCES", "FILE_PERMISSION_DENIED"],
+    ["ECONNRESET", "TOOL_FAILED"],
+  ])(
+    "目录读取在 MCP 返回层区分 %s 并隐藏原始错误",
+    async (code, expectedCode) => {
+      const rawDetail = "/private/path remote-secret";
+      const failure = Object.assign(new Error(rawDetail), { code });
+      const sftp = {
+        opendir: (_path: string, callback: (error: Error) => void) =>
+          callback(failure),
+      } as unknown as SFTPWrapper;
+      const files = new PlatformAgentFileService(
+        {
+          fileRequestProof: () => "unused",
+          withSftp: async (_project, _server, operation) =>
+            operation(sftp, new AbortController().signal),
+        },
+        new MemoryAgentStateStore(),
+      );
+      const { client } = await start(
+        undefined,
+        { ...principal, scopes: ["files:read"] },
+        { ...services, files },
+      );
+      const result = await client.callTool({
+        name: "cloudssh_files_list",
+        arguments: { serverId: "server-1", path: "/private/path" },
+      });
+      expect(result.isError).toBe(true);
+      expect(
+        JSON.parse((result.content as { text: string }[])[0].text),
+      ).toMatchObject({ code: expectedCode });
+      expect(JSON.stringify(result)).not.toContain("/private/path");
+      expect(JSON.stringify(result)).not.toContain("remote-secret");
+    },
+  );
   it("文件操作提交后报错时保留提交标志并明确告知结果不确定", async () => {
     const files = {
       delete: vi.fn(
