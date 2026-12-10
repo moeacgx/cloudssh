@@ -873,6 +873,12 @@ export function createAgentRouter(dependencies: AgentRouterDependencies) {
       markAgentOperationCommitted(req);
       res.json(result);
     } catch (error) {
+      if (
+        isAgentApiError(error) &&
+        error.code === "WRITE_DISPATCHED_STATE_UNAVAILABLE"
+      ) {
+        markAgentOperationDispatched(req);
+      }
       next(error);
     }
   });

@@ -737,7 +737,12 @@ export class AgentSessionBroker {
 
       try {
         await this.recorder?.recordInput(session, principal, data);
-      } catch {
+      } catch (error) {
+        if (
+          isAgentApiError(error) &&
+          error.code === "SESSION_RECORDING_UNAVAILABLE"
+        )
+          throw error;
         throw new AgentApiError(
           503,
           "WRITE_NOT_DISPATCHED",
@@ -745,43 +750,72 @@ export class AgentSessionBroker {
         );
       }
 
-      // 调用驱动之前持久化可能下发的标记，进程中断后仍可防止重复发送。
-      const expiresAt = await this.store.update((state) => {
-        const current = findSession(state, sessionId);
-        if (
-          current?.state !== "RUNNING" ||
-          current.runtimeId !== session.runtimeId
-        ) {
-          throw new AgentApiError(
-            409,
-            "SESSION_NOT_RUNNING",
-            "会话当前不可写入",
-          );
-        }
-        const active = getActiveLease(state, Date.now());
-        if (!active) throw invalidWriteLease();
-        findIdempotency(state, scopedKey)!.response = { status: "pending" };
-        return Date.parse(active.lease.expiresAt);
-      });
-      if (Date.now() >= expiresAt) {
-        await this.store.update((state) => {
-          findIdempotency(state, scopedKey)!.response = {
-            status: "not_dispatched",
-          };
+      const restoreUnsent = () =>
+        this.store.update((state) => {
+          const record = findIdempotency(state, scopedKey);
+          if (record) record.response = { status: "not_dispatched" };
         });
+      // 调用驱动之前持久化可能下发的标记，进程中断后仍可防止重复发送。
+      const expiresAt = await this.store
+        .update((state) => {
+          const current = findSession(state, sessionId);
+          if (
+            current?.state !== "RUNNING" ||
+            current.runtimeId !== session.runtimeId
+          ) {
+            throw new AgentApiError(
+              409,
+              "SESSION_NOT_RUNNING",
+              "会话当前不可写入",
+            );
+          }
+          const active = getActiveLease(state, Date.now());
+          if (!active) throw invalidWriteLease();
+          findIdempotency(state, scopedKey)!.response = {
+            status: "pending",
+            sessionId,
+          };
+          return Date.parse(active.lease.expiresAt);
+        })
+        .catch(async (error: unknown) => {
+          if (isAgentApiError(error)) throw error;
+          const restored = await restoreUnsent().then(
+            () => true,
+            () => false,
+          );
+          throw new AgentApiError(
+            503,
+            "WRITE_NOT_DISPATCHED",
+            restored
+              ? "写入状态保存失败，输入未下发；租约有效时可用原幂等键重试"
+              : "写入状态保存失败，输入未下发；原幂等键可能仍被锁定，请检查服务状态",
+          );
+        });
+      if (Date.now() >= expiresAt) {
+        // 下发标记无法恢复时优先保留防重，并返回当前请求的租约错误。
+        await restoreUnsent().catch(() => undefined);
         throw invalidWriteLease();
       }
       try {
         await this.driver.write(session.runtimeId, data);
       } catch {
+        await this.store
+          .update((state) => {
+            const record = findIdempotency(state, scopedKey)!;
+            record.response = { status: "unknown" };
+            record.createdAt = new Date().toISOString();
+          })
+          .catch(() => undefined);
         throw unknownWriteOutcome();
       }
 
       try {
         await this.store.update((state) => {
-          findIdempotency(state, scopedKey)!.response = { status: "success" };
+          const record = findIdempotency(state, scopedKey)!;
           const current = findSession(state, sessionId);
           const now = Date.now();
+          record.response = { status: "success" };
+          record.createdAt = new Date(now).toISOString();
           const active = getActiveLease(state, now);
           if (!current || !active) return;
           const { lease, attachment } = active;

@@ -212,7 +212,7 @@ export function createMcpTools(
     ),
     tool(
       "cloudssh_sessions_attach",
-      "Attach to a session. Read-write requires sessions:write and returns a lease for terminal input (default 5 minutes). Accepted new input renews the lease. If it expires, explicitly attach again with a new request_id. Set takeover=true only to replace the current writer intentionally.",
+      "Attach to a session. Read-write requires sessions:write and returns a lease for terminal input (default 5 minutes). Accepted new input renews a lease that is still active when the result is saved. If it expires, explicitly attach again with a new request_id. Set takeover=true only to replace the current writer intentionally.",
       "sessions:read",
       {
         ...session,

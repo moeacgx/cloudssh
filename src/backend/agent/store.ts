@@ -59,13 +59,19 @@ function trimSessionOutput(session: AgentSessionRecord): void {
 function recordReference(record: IdempotencyRecord): {
   sessionId?: string;
   jobId?: string;
+  status?: unknown;
 } {
   if (!record.response || typeof record.response !== "object") return {};
-  const response = record.response as { sessionId?: unknown; jobId?: unknown };
+  const response = record.response as {
+    sessionId?: unknown;
+    jobId?: unknown;
+    status?: unknown;
+  };
   return {
     sessionId:
       typeof response.sessionId === "string" ? response.sessionId : undefined,
     jobId: typeof response.jobId === "string" ? response.jobId : undefined,
+    status: response.status,
   };
 }
 
@@ -150,6 +156,7 @@ export function compactAgentPersistentState(
   }
 
   const sessionIds = new Set(state.sessions.map((session) => session.id));
+  const activeSessionIds = new Set(activeSessions.map((session) => session.id));
   const jobIds = new Set(state.jobs.map((job) => job.id));
   const protectedRecords: IdempotencyRecord[] = [];
   const recentRecords: IdempotencyRecord[] = [];
@@ -159,6 +166,9 @@ export function compactAgentPersistentState(
       (record.key.includes(SESSION_CREATE_SEGMENT) &&
         reference.sessionId &&
         sessionIds.has(reference.sessionId)) ||
+      (reference.status === "pending" &&
+        reference.sessionId &&
+        activeSessionIds.has(reference.sessionId)) ||
       (record.key.includes(":job:create:") &&
         reference.jobId &&
         jobIds.has(reference.jobId))

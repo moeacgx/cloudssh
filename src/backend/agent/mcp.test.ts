@@ -1000,6 +1000,76 @@ describe("CloudSSH HTTP MCP", () => {
     expect(driverWrite).toHaveBeenCalledTimes(1);
   });
 
+  it("录像永久不可用时保留录像错误，不提示继续同键重试", async () => {
+    const { write, recorder, driverWrite } = await setupWriteLease();
+    recorder.recordInput.mockRejectedValue(
+      new AgentApiError(
+        503,
+        "SESSION_RECORDING_UNAVAILABLE",
+        "团队会话录像不可用",
+      ),
+    );
+    await expect(write("recording-ended")).rejects.toMatchObject({
+      code: "SESSION_RECORDING_UNAVAILABLE",
+    });
+    expect(driverWrite).not.toHaveBeenCalled();
+  });
+
+  it("下发标记写入但同步失败后，原键仍可安全重试", async () => {
+    const { write, recorder, driverWrite, state } = await setupWriteLease();
+    const update = state.update.bind(state);
+    recorder.recordInput.mockImplementationOnce(async () => {
+      vi.spyOn(state, "update").mockImplementationOnce(async (mutator) => {
+        await update(mutator);
+        throw new Error("sync failed after sidecar update");
+      });
+    });
+    await expect(write("unsent")).rejects.toMatchObject({
+      code: "WRITE_NOT_DISPATCHED",
+    });
+    expect(driverWrite).not.toHaveBeenCalled();
+    await expect(write("unsent")).resolves.toEqual({
+      accepted: true,
+      duplicate: false,
+    });
+    expect(driverWrite).toHaveBeenCalledTimes(1);
+  });
+
+  it("下发前租约到期时，即使标记恢复失败也告知租约已失效", async () => {
+    const { now, write, recorder, driverWrite, state } =
+      await setupWriteLease();
+    const update = state.update.bind(state);
+    recorder.recordInput.mockImplementationOnce(async () => {
+      vi.spyOn(state, "update")
+        .mockImplementationOnce(async (mutator) => {
+          const result = await update(mutator);
+          vi.setSystemTime(now + 300_000);
+          return result;
+        })
+        .mockRejectedValueOnce(new Error("reset failed"));
+    });
+    await expect(write("expired-during-save")).rejects.toMatchObject({
+      code: "WRITE_LEASE_INVALID",
+    });
+    expect(driverWrite).not.toHaveBeenCalled();
+  });
+
+  it("长时间在途的写入记录在结果保存前保留，回放不会重复下发", async () => {
+    const { now, write, driverWrite } = await setupWriteLease();
+    driverWrite.mockImplementationOnce(async () => {
+      vi.setSystemTime(now + 8 * 24 * 60 * 60_000);
+    });
+    await expect(write("slow-driver")).resolves.toEqual({
+      accepted: true,
+      duplicate: false,
+    });
+    await expect(write("slow-driver")).resolves.toEqual({
+      accepted: true,
+      duplicate: true,
+    });
+    expect(driverWrite).toHaveBeenCalledTimes(1);
+  });
+
   it("MCP 自定义租约仅对读写附着有效，校验归属、互斥、接管和解除附着", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const now = Date.now();
