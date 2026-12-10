@@ -276,7 +276,22 @@ function sftpVoid(action: (callback: (error?: Error) => void) => void) {
 
 function isMissingSftpPath(error: unknown): boolean {
   const code = (error as { code?: unknown } | null)?.code;
-  return code === 2 || code === "ENOENT";
+  return code === 2 || code === "ENOENT" || code === "SSH_FX_NO_SUCH_FILE";
+}
+
+function rethrowSftpPathError(error: unknown): never {
+  if (isMissingSftpPath(error)) {
+    throw new AgentApiError(404, "FILE_PATH_NOT_FOUND", "远程路径不存在");
+  }
+  const code = (error as { code?: unknown } | null)?.code;
+  if (code === 3 || code === "EACCES" || code === "SSH_FX_PERMISSION_DENIED") {
+    throw new AgentApiError(
+      403,
+      "FILE_PERMISSION_DENIED",
+      "远程路径访问被拒绝",
+    );
+  }
+  throw error;
 }
 
 async function lstatIfExists(
@@ -694,7 +709,7 @@ export class PlatformAgentFileService implements AgentFileService {
       throw new AgentApiError(
         429,
         "FILE_OPERATION_CONCURRENCY_EXCEEDED",
-        "同时执行的文件操作过多，请稍后重试",
+        `同时执行的文件操作过多（每个调用主体 ${MAX_CONCURRENT_FILE_OPERATIONS_PER_PRINCIPAL} 个，全局 ${MAX_CONCURRENT_FILE_OPERATIONS} 个）。本次请求未执行，请等待在途请求结束后重试，写操作请复用原幂等键`,
       );
     }
     this.activeOperations += 1;
@@ -930,7 +945,7 @@ export class PlatformAgentFileService implements AgentFileService {
           path,
           MAX_DIRECTORY_ENTRIES,
           operationSignal,
-        );
+        ).catch(rethrowSftpPathError);
         return {
           path,
           files: entries.map((entry) => toEntry(path, entry)),
@@ -956,7 +971,7 @@ export class PlatformAgentFileService implements AgentFileService {
       async (sftp, operationSignal) => {
         const attrs = await sftpCall<Stats>((callback) =>
           sftp.stat(path, callback),
-        );
+        ).catch(rethrowSftpPathError);
         if (attrs.isDirectory()) {
           throw new AgentApiError(400, "NOT_A_FILE", "目标路径是目录");
         }
@@ -968,7 +983,7 @@ export class PlatformAgentFileService implements AgentFileService {
           path,
           MAX_READ_BYTES + 1,
           operationSignal,
-        );
+        ).catch(rethrowSftpPathError);
         const truncated =
           reportedSize > MAX_READ_BYTES || data.length > MAX_READ_BYTES;
         const content = data.subarray(0, MAX_READ_BYTES).toString("utf8");

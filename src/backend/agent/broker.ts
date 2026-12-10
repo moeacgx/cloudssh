@@ -8,6 +8,7 @@ import {
   type AgentStateStore,
 } from "./store.js";
 import type {
+  AgentAttachment,
   AgentPersistentState,
   AgentPrincipal,
   AgentScope,
@@ -23,6 +24,7 @@ import type { AgentSessionRecorder } from "./recording.js";
 
 const DEFAULT_LEASE_MS = 30_000;
 const DEFAULT_ATTACHMENT_IDLE_MS = 90_000;
+export const MCP_WRITE_LEASE_TTL_MS = { min: 30_000, max: 300_000 } as const;
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
 const MAX_READ_BYTES = 256 * 1024;
 const ACTIVE_STATES = new Set(["CREATING", "RUNNING", "RECOVERING"]);
@@ -31,6 +33,7 @@ interface EphemeralWriteLeaseSnapshot {
   principalId: string;
   attachmentId: string;
   leaseId: string;
+  leaseMs: number;
   expiresAt: number;
   nextPersistAt: number;
   runtimeId: string;
@@ -109,6 +112,43 @@ function isLeaseExpired(
   if (!expiresAt) return true;
   const timestamp = Date.parse(expiresAt);
   return !Number.isFinite(timestamp) || timestamp <= now;
+}
+
+function activeWriteLease(
+  session: AgentSessionRecord | undefined,
+  principalId: string,
+  attachmentId: string,
+  leaseId: string,
+  now: number,
+) {
+  const lease = session?.writeLease;
+  const attachment = session?.attachments.find(
+    (candidate) =>
+      candidate.id === attachmentId &&
+      candidate.principalId === principalId &&
+      candidate.mode === "read-write",
+  );
+  if (
+    !lease ||
+    !attachment ||
+    lease.id !== leaseId ||
+    lease.holderId !== `${principalId}:${attachmentId}` ||
+    isLeaseExpired(lease.expiresAt, now)
+  )
+    return null;
+  return { lease, attachment };
+}
+
+function invalidWriteLease() {
+  return new AgentApiError(409, "WRITE_LEASE_INVALID", "写入租约无效或已过期");
+}
+
+function unknownWriteOutcome() {
+  return new AgentApiError(
+    409,
+    "WRITE_OUTCOME_UNKNOWN",
+    "写入结果无法确认，请先读取终端输出确认是否已执行",
+  );
 }
 
 function assertScope(principal: AgentPrincipal, scope: AgentScope): void {
@@ -421,9 +461,28 @@ export class AgentSessionBroker {
     mode: "read-only" | "read-write",
     takeover = false,
     idempotencyKey = "",
+    mcpLease?: { ttlMs?: number },
   ) {
     assertScope(principal, "sessions:read");
     if (mode === "read-write") assertScope(principal, "sessions:write");
+    const requestedTtlMs = mcpLease?.ttlMs;
+    if (
+      requestedTtlMs !== undefined &&
+      (mode !== "read-write" ||
+        !Number.isInteger(requestedTtlMs) ||
+        requestedTtlMs < MCP_WRITE_LEASE_TTL_MS.min ||
+        requestedTtlMs > MCP_WRITE_LEASE_TTL_MS.max)
+    ) {
+      throw new AgentApiError(
+        400,
+        "INVALID_WRITE_LEASE_TTL",
+        "仅可为读写附着设置 30 至 300 秒的写入租约",
+      );
+    }
+    const writeLeaseTtlMs =
+      mcpLease && mode === "read-write"
+        ? (requestedTtlMs ?? MCP_WRITE_LEASE_TTL_MS.max)
+        : undefined;
     if (!idempotencyKey) {
       throw new AgentApiError(
         400,
@@ -433,7 +492,8 @@ export class AgentSessionBroker {
     }
 
     const scopedKey = `${principal.principalId}:session:${sessionId}:attach:${idempotencyKey}`;
-    const hash = requestHash({ mode, takeover });
+    // 未显式指定时仍按原字段计算幂等哈希，重放使用原附件的时长。
+    const hash = requestHash({ mode, takeover, leaseTtlMs: requestedTtlMs });
 
     const attachToSession = async () => {
       await this.requireSession(principal, sessionId);
@@ -459,7 +519,7 @@ export class AgentSessionBroker {
           if (
             !attachment ||
             attachment.mode !== mode ||
-            Date.parse(attachment.lastSeenAt) + this.attachmentIdleMs <= now
+            this.isAttachmentExpired(attachment, now)
           ) {
             throw new AgentApiError(
               409,
@@ -468,13 +528,13 @@ export class AgentSessionBroker {
             );
           }
 
-          const timestamp = new Date(now).toISOString();
           let lease = null;
           if (mode === "read-write") {
             const expectedHolder = `${principal.principalId}:${attachment.id}`;
             if (
               !session.writeLease ||
-              session.writeLease.holderId !== expectedHolder
+              session.writeLease.holderId !== expectedHolder ||
+              isLeaseExpired(session.writeLease.expiresAt, now)
             ) {
               throw new AgentApiError(
                 409,
@@ -482,14 +542,8 @@ export class AgentSessionBroker {
                 "上次附着的写入权已经失效，请使用新的幂等键重新附着",
               );
             }
-            session.writeLease.expiresAt = new Date(
-              now + this.leaseMs,
-            ).toISOString();
             lease = structuredClone(session.writeLease);
           }
-          attachment.lastSeenAt = timestamp;
-          session.lastDetachedAt = null;
-          session.updatedAt = timestamp;
           return {
             session: publicSession(structuredClone(session)),
             attachmentId: attachment.id,
@@ -533,7 +587,9 @@ export class AgentSessionBroker {
             id: crypto.randomUUID(),
             holderId: `${principal.principalId}:${attachmentId}`,
             acquiredAt: timestamp,
-            expiresAt: new Date(now + this.leaseMs).toISOString(),
+            expiresAt: new Date(
+              now + (writeLeaseTtlMs ?? this.leaseMs),
+            ).toISOString(),
           };
           session.writeLease = lease;
         }
@@ -544,6 +600,7 @@ export class AgentSessionBroker {
           mode,
           attachedAt: timestamp,
           lastSeenAt: timestamp,
+          ...(writeLeaseTtlMs === undefined ? {} : { writeLeaseTtlMs }),
         });
         session.lastDetachedAt = null;
         session.updatedAt = timestamp;
@@ -641,7 +698,15 @@ export class AgentSessionBroker {
 
       const scopedKey = `${principal.principalId}:session:${sessionId}:write:${idempotencyKey}`;
       const hash = requestHash({ attachmentId, leaseId, data });
-      const reservation = await this.store.update((state) => {
+      const getActiveLease = (state: AgentPersistentState, now: number) =>
+        activeWriteLease(
+          findSession(state, sessionId),
+          principal.principalId,
+          attachmentId,
+          leaseId,
+          now,
+        );
+      const duplicate = await this.store.update((state) => {
         const existing = findIdempotency(state, scopedKey);
         if (existing) {
           if (existing.requestHash !== hash) {
@@ -652,72 +717,90 @@ export class AgentSessionBroker {
             );
           }
           const outcome = existing.response as { status?: string };
-          if (outcome.status !== "success") {
-            throw new AgentApiError(
-              409,
-              "WRITE_OUTCOME_UNKNOWN",
-              "上次写入结果无法确认，请读取终端输出后使用新的幂等键",
-            );
-          }
-          return {
-            duplicate: true,
-            runtimeId: currentRuntimeId(state, sessionId),
-          };
+          if (outcome.status === "success") return true;
+          if (outcome.status !== "not_dispatched") throw unknownWriteOutcome();
         }
-        assertIdempotencyCapacity(state);
-        const current = findSession(state, sessionId)!;
-        const expectedHolder = `${principal.principalId}:${attachmentId}`;
-        const attachment = current.attachments.find(
-          (candidate) =>
-            candidate.id === attachmentId &&
-            candidate.principalId === principal.principalId,
+        const now = Date.now();
+        if (!getActiveLease(state, now)) throw invalidWriteLease();
+        if (!existing) {
+          assertIdempotencyCapacity(state);
+          state.idempotency.push({
+            key: scopedKey,
+            requestHash: hash,
+            response: { status: "not_dispatched" },
+            createdAt: new Date(now).toISOString(),
+          });
+        }
+        return false;
+      });
+      if (duplicate) return { accepted: true, duplicate: true };
+
+      try {
+        await this.recorder?.recordInput(session, principal, data);
+      } catch {
+        throw new AgentApiError(
+          503,
+          "WRITE_NOT_DISPATCHED",
+          "终端输入录像失败，本次写入未下发；租约有效时可使用原幂等键和相同参数重试",
         );
+      }
+
+      // 调用驱动之前持久化可能下发的标记，进程中断后仍可防止重复发送。
+      const expiresAt = await this.store.update((state) => {
+        const current = findSession(state, sessionId);
         if (
-          !attachment ||
-          attachment.mode !== "read-write" ||
-          !current.writeLease ||
-          current.writeLease.id !== leaseId ||
-          current.writeLease.holderId !== expectedHolder ||
-          isLeaseExpired(current.writeLease.expiresAt, Date.now())
+          current?.state !== "RUNNING" ||
+          current.runtimeId !== session.runtimeId
         ) {
           throw new AgentApiError(
             409,
-            "WRITE_LEASE_INVALID",
-            "写入租约无效或已过期",
+            "SESSION_NOT_RUNNING",
+            "会话当前不可写入",
           );
         }
-        const now = new Date().toISOString();
-        current.writeLease.expiresAt = new Date(
-          Date.now() + this.leaseMs,
-        ).toISOString();
-        attachment.lastSeenAt = now;
-        current.lastDetachedAt = null;
-        current.updatedAt = now;
-        state.idempotency.push({
-          key: scopedKey,
-          requestHash: hash,
-          response: { status: "pending" },
-          createdAt: now,
-        });
-        return { duplicate: false, runtimeId: current.runtimeId! };
+        const active = getActiveLease(state, Date.now());
+        if (!active) throw invalidWriteLease();
+        findIdempotency(state, scopedKey)!.response = { status: "pending" };
+        return Date.parse(active.lease.expiresAt);
       });
-      if (!reservation.duplicate) {
-        try {
-          await this.recorder?.recordInput(session, principal, data);
-          await this.driver.write(reservation.runtimeId, data);
-          await this.store.update((state) => {
-            const record = findIdempotency(state, scopedKey)!;
-            record.response = { status: "success" };
-          });
-        } catch (error) {
-          await this.store.update((state) => {
-            const record = findIdempotency(state, scopedKey)!;
-            record.response = { status: "unknown" };
-          });
-          throw error;
-        }
+      if (Date.now() >= expiresAt) {
+        await this.store.update((state) => {
+          findIdempotency(state, scopedKey)!.response = {
+            status: "not_dispatched",
+          };
+        });
+        throw invalidWriteLease();
       }
-      return { accepted: true, duplicate: reservation.duplicate };
+      try {
+        await this.driver.write(session.runtimeId, data);
+      } catch {
+        throw unknownWriteOutcome();
+      }
+
+      try {
+        await this.store.update((state) => {
+          findIdempotency(state, scopedKey)!.response = { status: "success" };
+          const current = findSession(state, sessionId);
+          const now = Date.now();
+          const active = getActiveLease(state, now);
+          if (!current || !active) return;
+          const { lease, attachment } = active;
+          const timestamp = new Date(now).toISOString();
+          lease.expiresAt = new Date(
+            now + (attachment.writeLeaseTtlMs ?? this.leaseMs),
+          ).toISOString();
+          attachment.lastSeenAt = timestamp;
+          current.lastDetachedAt = null;
+          current.updatedAt = timestamp;
+        });
+      } catch {
+        throw new AgentApiError(
+          503,
+          "WRITE_DISPATCHED_STATE_UNAVAILABLE",
+          "终端输入已下发，结果状态暂不可用；请检查终端输出，勿用新幂等键重发",
+        );
+      }
+      return { accepted: true, duplicate: false };
     });
     this.ephemeralWriteLeases.delete(sessionId);
     return result;
@@ -800,7 +883,7 @@ export class AgentSessionBroker {
             );
           }
           session.writeLease.expiresAt = new Date(
-            now + this.leaseMs,
+            now + (attachment.writeLeaseTtlMs ?? this.leaseMs),
           ).toISOString();
           lease = structuredClone(session.writeLease);
         }
@@ -1349,7 +1432,7 @@ export class AgentSessionBroker {
 
     if (cacheMatches && cached && cached.expiresAt > now) {
       // 活跃输入本身就是租约心跳；持久层只需按固定窗口批量同步。
-      cached.expiresAt = now + this.leaseMs;
+      cached.expiresAt = now + cached.leaseMs;
       if (now < cached.nextPersistAt) return cached;
       return this.persistEphemeralWriteLease(
         principal,
@@ -1416,7 +1499,8 @@ export class AgentSessionBroker {
       }
 
       const timestamp = new Date(now).toISOString();
-      const expiresAt = now + this.leaseMs;
+      const leaseMs = attachment.writeLeaseTtlMs ?? this.leaseMs;
+      const expiresAt = now + leaseMs;
       session.writeLease.expiresAt = new Date(expiresAt).toISOString();
       attachment.lastSeenAt = timestamp;
       session.lastDetachedAt = null;
@@ -1428,15 +1512,17 @@ export class AgentSessionBroker {
       return {
         runtimeId: session.runtimeId,
         expiresAt,
+        leaseMs,
         recordingSession,
       };
     });
 
-    const persistInterval = Math.max(1, Math.floor(this.leaseMs / 3));
+    const persistInterval = Math.max(1, Math.floor(snapshot.leaseMs / 3));
     const cached: EphemeralWriteLeaseSnapshot = {
       principalId: principal.principalId,
       attachmentId,
       leaseId,
+      leaseMs: snapshot.leaseMs,
       expiresAt: snapshot.expiresAt,
       nextPersistAt: now + persistInterval,
       runtimeId: snapshot.runtimeId,
@@ -1480,7 +1566,7 @@ export class AgentSessionBroker {
       }
       const timestamp = new Date().toISOString();
       session.writeLease.expiresAt = new Date(
-        Date.now() + this.leaseMs,
+        Date.now() + (attachment.writeLeaseTtlMs ?? this.leaseMs),
       ).toISOString();
       attachment.lastSeenAt = timestamp;
       session.lastDetachedAt = null;
@@ -1514,14 +1600,26 @@ export class AgentSessionBroker {
     });
   }
 
+  private isAttachmentExpired(
+    attachment: AgentAttachment,
+    now: number,
+  ): boolean {
+    // 读写附件的闲置回收时间至少覆盖已发放的写入租约。
+    const idleMs = Math.max(
+      this.attachmentIdleMs,
+      attachment.mode === "read-write" ? (attachment.writeLeaseTtlMs ?? 0) : 0,
+    );
+    const lastSeenAt = Date.parse(attachment.lastSeenAt);
+    return !Number.isFinite(lastSeenAt) || lastSeenAt + idleMs <= now;
+  }
+
   private pruneExpiredAttachments(
     session: AgentSessionRecord,
     now: number,
   ): void {
     const previousCount = session.attachments.length;
     session.attachments = session.attachments.filter(
-      (attachment) =>
-        Date.parse(attachment.lastSeenAt) + this.attachmentIdleMs > now,
+      (attachment) => !this.isAttachmentExpired(attachment, now),
     );
     if (session.attachments.length === previousCount) return;
 
@@ -1596,15 +1694,4 @@ export class AgentSessionBroker {
       // 单个浏览器结束回调异常不能阻塞会话状态收尾。
     }
   }
-}
-
-function currentRuntimeId(
-  state: Awaited<ReturnType<AgentStateStore["read"]>>,
-  sessionId: string,
-): string {
-  const runtimeId = findSession(state, sessionId)?.runtimeId;
-  if (!runtimeId) {
-    throw new AgentApiError(409, "SESSION_NOT_RUNNING", "会话当前不可写入");
-  }
-  return runtimeId;
 }
