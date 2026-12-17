@@ -189,14 +189,14 @@ async function setupWriteLease() {
 }
 
 describe("CloudSSH HTTP MCP", () => {
-  it("documents write constraints on mkdir and upload", () => {
+  it("创建目录和上传文件的工具说明包含写入约束", () => {
     const tools = createMcpTools(services, principal);
     for (const name of ["cloudssh_files_mkdir", "cloudssh_files_upload"]) {
       const description = tools.find((tool) => tool.name === name)?.description;
-      expect(description, name).toContain("writable by the connected SSH user");
-      expect(description, name).toContain("reuse the same request_id");
+      expect(description, name).toContain("SSH 用户必须对目标父目录有写权限");
+      expect(description, name).toContain("复用同一个 request_id");
       expect(description, name).toContain("OUTCOME_UNKNOWN");
-      expect(description, name).toContain("never retry with a new request_id");
+      expect(description, name).toContain("禁止更换 request_id 重试");
     }
   });
   it("rejects unavailable file service before using an existing transfer manager", async () => {

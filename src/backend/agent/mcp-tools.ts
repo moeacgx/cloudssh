@@ -14,14 +14,19 @@ const id = z.string().trim().min(1).max(128);
 const path = z.string().min(1).max(4096);
 const write = {
   request_id: id.describe(
-    "Unique retry identifier; reuse with exactly the same arguments",
+    "请求唯一标识。同一次操作重试时复用原 request_id 和完全相同的参数。",
   ),
 };
 const server = { serverId: id };
 const session = { sessionId: id };
 const file = { ...server, path };
 const jobsScope = "jobs:execute";
-const fileReadRetry = `File operations share ${AGENT_FILE_LIMITS.maxConcurrentFileOperationsPerPrincipal} slots per principal and ${AGENT_FILE_LIMITS.maxConcurrentFileOperations} per service. On FILE_OPERATION_CONCURRENCY_EXCEEDED, wait for pending requests to finish, then retry the rejected read with the same arguments. Use sequential calls if the service is busy.`;
+const fileReadRetry =
+  `文件操作的并发上限为每个调用方 ${AGENT_FILE_LIMITS.maxConcurrentFileOperationsPerPrincipal} 个、整个服务 ${AGENT_FILE_LIMITS.maxConcurrentFileOperations} 个。` +
+  "遇到 FILE_OPERATION_CONCURRENCY_EXCEEDED 时，等待在途请求结束，再用原参数重试被拒绝的读取请求。服务繁忙时请逐个调用。";
+const fileWriteConstraints =
+  "当前 SSH 用户必须对目标父目录有写权限。整个操作复用同一个 request_id。" +
+  "遇到 OUTCOME_UNKNOWN 时立即停止并检查目标，禁止更换 request_id 重试。";
 interface McpOperationObserver {
   onCommitted?: () => void;
 }
@@ -115,7 +120,7 @@ export function createMcpTools(
   return [
     tool(
       "cloudssh_context",
-      "Call first: current service, authorized projects, scopes and execution rules.",
+      "首次使用 CloudSSH 时先调用此工具，查看当前服务、已授权项目、权限范围和执行规则。",
       null,
       {},
       async () => ({
@@ -123,26 +128,26 @@ export function createMcpTools(
         projectIds: principal.projectIds ?? [principal.projectId],
         scopes: principal.scopes,
         rules: [
-          "Writes require request_id; retry with the same ID and arguments.",
+          "写操作必须提供 request_id。重试时复用原 request_id 和完全相同的参数。",
           ...(isMcpToolAuthorized(principal, { scope: jobsScope })
             ? [
-                "For standalone commands, call cloudssh_jobs_execute with a request_id and poll cloudssh_jobs_status with the returned job ID for stdout, stderr and exit code. Reuse the same request_id and arguments if submission must be retried.",
+                "执行单条远程命令时，带上 request_id 调用 cloudssh_jobs_execute。将返回的 job.id 作为 jobId，轮询 cloudssh_jobs_status 获取标准输出、标准错误和退出码。重新提交时复用原 request_id 和参数。",
               ]
             : []),
-          "Never request existing SSH credentials. Audit stores metadata only.",
+          "禁止索取已有的 SSH 凭据。审计仅记录元数据。",
         ],
       }),
     ),
     tool(
       "cloudssh_servers_list",
-      "List authorized hosts without credentials.",
+      "查询 CloudSSH 已授权的服务器列表。按项目和返回的显示名称或地址定位 serverId，显示名称优先使用项目别名。结果不含登录凭据。",
       null,
       {},
       async () => ({ servers: await services.servers.list(principal) }),
     ),
     tool(
       "cloudssh_jobs_execute",
-      "Execute a remote command asynchronously; poll the returned job ID.",
+      "在指定的 CloudSSH 服务器上通过 SSH 异步执行远程命令。将返回的 job.id 作为 jobId，调用 cloudssh_jobs_status 查询结果。",
       jobsScope,
       {
         ...server,
@@ -157,21 +162,21 @@ export function createMcpTools(
     ),
     tool(
       "cloudssh_jobs_list",
-      "List this key's command jobs.",
+      "列出当前 CloudSSH 密钥提交的远程命令任务。",
       jobsScope,
       {},
       async () => ({ jobs: await services.jobs.list(principal) }),
     ),
     tool(
       "cloudssh_jobs_status",
-      "Get command state, stdout, stderr and exit code.",
+      "按 jobId 查询 CloudSSH 远程命令的任务状态、标准输出、标准错误和退出码。",
       jobsScope,
       { jobId: id },
       async (a) => ({ job: await services.jobs.status(principal, a.jobId) }),
     ),
     tool(
       "cloudssh_jobs_cancel",
-      "Cancel a command job.",
+      "按 jobId 取消 CloudSSH 远程命令任务。",
       jobsScope,
       { jobId: id, ...write },
       async (a) => ({ job: await services.jobs.cancel(principal, a.jobId) }),
@@ -179,7 +184,7 @@ export function createMcpTools(
     ),
     tool(
       "cloudssh_sessions_create",
-      "Create a persistent SSH session.",
+      "在指定的 CloudSSH 服务器上创建持久 SSH 会话，用于交互式终端操作。",
       "sessions:create",
       {
         ...server,
@@ -196,14 +201,14 @@ export function createMcpTools(
     ),
     tool(
       "cloudssh_sessions_list",
-      "List accessible persistent sessions.",
+      "列出当前有权访问的 CloudSSH 持久 SSH 会话。",
       "sessions:read",
       {},
       async () => ({ sessions: await services.sessions.list(principal) }),
     ),
     tool(
       "cloudssh_sessions_status",
-      "Get persistent session status.",
+      "按 sessionId 查询 CloudSSH 持久 SSH 会话的状态。",
       "sessions:read",
       session,
       async (a) => ({
@@ -212,7 +217,8 @@ export function createMcpTools(
     ),
     tool(
       "cloudssh_sessions_attach",
-      "Attach to a session. Read-write requires sessions:write and returns a lease for terminal input (default 5 minutes). Accepted new input renews a lease that is still active when the result is saved. If it expires, explicitly attach again with a new request_id. Set takeover=true only to replace the current writer intentionally.",
+      "附着到已有的 CloudSSH 持久 SSH 会话。默认只读，read-write 模式需要 sessions:write 权限，并返回终端写入租约，默认有效期为 5 分钟。" +
+        "接受新输入并保存结果时，仍有效的租约会自动续期。租约过期后，使用新的 request_id 重新附着。仅在明确需要接管当前写入者时设置 takeover=true。",
       "sessions:read",
       {
         ...session,
@@ -226,7 +232,7 @@ export function createMcpTools(
           .max(MCP_WRITE_LEASE_TTL_MS.max)
           .optional()
           .describe(
-            "Read-write only. Lease duration in milliseconds (30000 to 300000, default 300000).",
+            "仅适用于 read-write 模式。租约时长为 30000 至 300000 毫秒，默认 300000 毫秒。",
           ),
       },
       async (a) =>
@@ -242,7 +248,7 @@ export function createMcpTools(
     ),
     tool(
       "cloudssh_sessions_read",
-      "Read terminal output using the returned cursor for subsequent reads.",
+      "读取 CloudSSH 会话的终端输出。后续读取时将上次返回的游标传入 cursor。",
       "sessions:read",
       {
         ...session,
@@ -261,7 +267,7 @@ export function createMcpTools(
     ),
     tool(
       "cloudssh_sessions_write",
-      "Send terminal input using the attachment and an active write lease. Reads and status checks do not renew the lease.",
+      "向 CloudSSH 会话的终端发送输入，需提供附着标识 attachmentId 和有效的写入租约 leaseId。读取输出和查询状态不会续期。",
       "sessions:write",
       {
         ...session,
@@ -283,7 +289,7 @@ export function createMcpTools(
     ),
     tool(
       "cloudssh_sessions_close",
-      "Close a persistent session.",
+      "按 sessionId 关闭 CloudSSH 持久 SSH 会话。",
       "sessions:close",
       { ...session, ...write },
       async (a) => ({
@@ -293,21 +299,24 @@ export function createMcpTools(
     ),
     tool(
       "cloudssh_files_list",
-      `List a remote directory. ${fileReadRetry}`,
+      `通过 CloudSSH 的 SFTP 服务列出远程目录中的文件和子目录。${fileReadRetry}`,
       "files:read",
       { ...server, path: path.default(".") },
       async (a) => files().list(principal, a.serverId, a.path),
     ),
     tool(
       "cloudssh_files_read",
-      `Read a bounded UTF-8 remote file; inspect truncated in the result. ${fileReadRetry}`,
+      `通过 CloudSSH 读取远程 UTF-8 文本文件，最多读取 4 MiB。检查返回的 truncated 判断内容是否被截断。${fileReadRetry}`,
       "files:read",
       file,
       async (a) => files().read(principal, a.serverId, a.path),
     ),
     tool(
       "cloudssh_files_upload",
-      "Upload binary chunks (max 256 KiB decoded, 64 MiB total). Use one request_id/size/lowercase SHA-256 for the whole file. Send contiguous offset/dataBase64 chunks; retry identical chunks on failure. Set finalize=true only when all bytes are staged. Staging expires after 10 idle minutes or restart; restart from offset 0 with the SAME request_id. Remote upload uses existing idempotency and replaces the destination file. Constraints: the target parent directory must be writable by the connected SSH user; reuse the same request_id for the whole operation; after OUTCOME_UNKNOWN stop and inspect the target before doing anything else, and never retry with a new request_id.",
+      "通过 CloudSSH 分块上传二进制文件，提交时覆盖远程目标文件。文件最大 64 MiB，每块解码后最大 256 KiB。" +
+        "同一文件的所有分块共用 size 和小写十六进制 sha256。按连续的字节偏移量 offset 发送 dataBase64，重试时原样发送该分块。" +
+        "全部字节暂存完成后才能设置 finalize=true。空闲 10 分钟或服务重启后暂存失效，须沿用原 request_id 从 offset=0 重新上传，确保幂等提交。" +
+        fileWriteConstraints,
       "files:write",
       {
         ...file,
@@ -327,7 +336,9 @@ export function createMcpTools(
     ),
     tool(
       "cloudssh_files_download",
-      "Download binary file (max 64 MiB) as Base64 chunks. First call offset=0 without transferId snapshots the file; reuse returned transferId and nextOffset until eof. Max chunk 256 KiB; snapshot expires after 10 idle minutes or restart. Decode and assemble CLIENT-side; verify total size/SHA-256 before publishing, use exclusive creation (no overwrite) unless explicitly requested. No client-local path is accepted.",
+      "通过 CloudSSH 分块下载远程二进制文件，文件最大 64 MiB，每块最大 256 KiB。首次调用传 offset=0 并省略 transferId，以创建文件快照。" +
+        "后续复用返回的 transferId，将 nextOffset 作为下一次的 offset，直到 eof=true。空闲 10 分钟或服务重启后快照失效。" +
+        "工具不接收本地路径。客户端需解码并拼接 Base64 分块，核对总大小和 SHA-256 后再保存。除非明确要求覆盖，否则以独占方式新建文件。",
       "files:read",
       {
         ...file,
@@ -349,7 +360,7 @@ export function createMcpTools(
     ),
     tool(
       "cloudssh_files_mkdir",
-      "Create a remote directory. Constraints: the target parent directory must be writable by the connected SSH user; reuse the same request_id for the whole operation; after OUTCOME_UNKNOWN stop and inspect the target before doing anything else, and never retry with a new request_id.",
+      `通过 CloudSSH 创建远程目录，设置 recursive=true 可一并创建缺失的父目录。${fileWriteConstraints}`,
       "files:write",
       { ...file, ...write, recursive: z.boolean().default(false) },
       async (a, observer) =>
@@ -366,7 +377,7 @@ export function createMcpTools(
     ),
     tool(
       "cloudssh_files_rename",
-      "Move or rename a remote file.",
+      "通过 CloudSSH 移动或重命名远程文件。",
       "files:write",
       { ...server, ...write, sourcePath: path, destinationPath: path },
       async (a, observer) =>
@@ -383,7 +394,7 @@ export function createMcpTools(
     ),
     tool(
       "cloudssh_files_delete",
-      "Delete a remote file or directory. Destructive operation.",
+      "通过 CloudSSH 删除远程文件或目录。这是破坏性操作，设置 recursive=true 会递归删除目录内容。",
       "files:write",
       { ...file, ...write, recursive: z.boolean().default(false) },
       async (a, observer) =>
