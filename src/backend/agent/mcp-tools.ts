@@ -140,7 +140,7 @@ export function createMcpTools(
     ),
     tool(
       "cloudssh_servers_list",
-      "查询 CloudSSH 已授权的服务器列表，按项目和主机名查找目标服务器的 serverId。结果不含登录凭据。",
+      "查询 CloudSSH 已授权的服务器列表。按项目和返回的显示名称或地址定位 serverId，显示名称优先使用项目别名。结果不含登录凭据。",
       null,
       {},
       async () => ({ servers: await services.servers.list(principal) }),
