@@ -143,29 +143,14 @@ const isInElectronWebView = () => {
   return false;
 };
 
-function PasswordInput({
-  value,
-  onChange,
-  placeholder,
-  disabled,
-  id,
-}: {
-  value: string;
-  onChange: (v: string) => void;
-  placeholder?: string;
-  disabled?: boolean;
-  id?: string;
-}) {
+function PasswordInput(props: React.ComponentProps<"input">) {
   const [show, setShow] = useState(false);
   return (
     <div className="relative">
       <Input
-        id={id}
+        placeholder="••••••••"
+        {...props}
         type={show ? "text" : "password"}
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        placeholder={placeholder ?? "••••••••"}
-        disabled={disabled}
         className="pr-9 font-mono"
       />
       <button
@@ -222,9 +207,11 @@ export function Auth({ onLogin }: AuthProps) {
     Record<number, boolean>
   >({});
 
+  // 登录、注册和重置表单互斥。提交时读取实际输入，兼容未触发 onChange 的自动填充。
+  const usernameRef = useRef<HTMLInputElement>(null);
+  const passwordRef = useRef<HTMLInputElement>(null);
+  const confirmPasswordRef = useRef<HTMLInputElement>(null);
   const [username, setUsername] = useState("");
-  const [password, setPassword] = useState("");
-  const [confirmPassword, setConfirmPassword] = useState("");
   const [rememberMe, setRememberMe] = useState(() => {
     try {
       return localStorage.getItem("rememberMe") === "true";
@@ -239,8 +226,6 @@ export function Auth({ onLogin }: AuthProps) {
 
   const [resetStep, setResetStep] = useState<ResetStep>("email");
   const [resetCode, setResetCode] = useState("");
-  const [newPassword, setNewPassword] = useState("");
-  const [confirmNewPassword, setConfirmNewPassword] = useState("");
   const [resetTempToken, setResetTempToken] = useState("");
 
   const [language, setLanguage] = useState(() =>
@@ -254,7 +239,8 @@ export function Auth({ onLogin }: AuthProps) {
   }
 
   const [registrationAllowed, setRegistrationAllowed] = useState(true);
-  const [passwordLoginAllowed, setPasswordLoginAllowed] = useState(true);
+  const [passwordLoginAllowed, setPasswordLoginAllowed] = useState<boolean>();
+  const passwordLoginDisabled = passwordLoginAllowed === false;
   const [passwordResetAllowed, setPasswordResetAllowed] = useState(true);
   const [ssoProviders, setSsoProviders] = useState<SSOProviderPublic[]>([]);
   const [ssoProvidersLoaded, setSsoProvidersLoaded] = useState(false);
@@ -492,36 +478,63 @@ export function Auth({ onLogin }: AuthProps) {
     }
   }, [onLogin, t]);
 
-  function resetAll() {
-    setUsername("");
-    setPassword("");
-    setConfirmPassword("");
-    setResetStep("email");
-    setResetCode("");
-    setNewPassword("");
-    setConfirmNewPassword("");
-    setResetTempToken("");
-    setTotpCode("");
-    setTotpTempToken("");
+  function getUsername() {
+    return (usernameRef.current?.value ?? username).trim();
+  }
+
+  function isValidNewPassword(password: string) {
+    if (password.length < 6) {
+      toast.error(t("errors.minLength", { min: 6 }));
+      return false;
+    }
+    if (password !== confirmPasswordRef.current?.value) {
+      toast.error(t("errors.passwordMismatch"));
+      return false;
+    }
+    return true;
   }
 
   function switchView(v: AuthView) {
-    const currentUsername = username;
-    resetAll();
-    if (v === "reset") setUsername(currentUsername);
+    setUsername(v === "reset" ? getUsername() : "");
+    setResetStep("email");
+    setResetCode("");
+    setResetTempToken("");
+    setTotpCode("");
+    setTotpTempToken("");
     setView(v);
   }
 
-  async function handleLogin(e: React.FormEvent) {
+  async function handlePasswordSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!username.trim()) {
-      toast.error(t("errors.requiredField"));
+    const registering = view === "register";
+    if (loading || (!registering && passwordLoginDisabled)) return;
+
+    const loginUsername = getUsername();
+    const loginPassword = passwordRef.current?.value ?? "";
+    if (!loginUsername || !loginPassword) {
+      toast.error(t("errors.loginFieldsRequired"));
       return;
     }
+    if (registering && !isValidNewPassword(loginPassword)) return;
+
+    let accountCreated = false;
     setLoading(true);
     try {
-      const res = await loginUser(username.trim(), password, rememberMe);
+      if (registering) {
+        await registerUser(loginUsername, loginPassword);
+        accountCreated = true;
+        setFirstUser(false);
+        // 仅在确认允许密码登录后才自动登录。
+        if (!passwordLoginAllowed) {
+          switchView("login");
+          toast.success(t("messages.registrationNeedsLogin"));
+          return;
+        }
+      }
+
+      const res = await loginUser(loginUsername, loginPassword, rememberMe);
       if (res.requires_totp) {
+        setUsername(loginUsername);
         setTotpTempToken(res.temp_token);
         setView("totp");
         return;
@@ -558,22 +571,36 @@ export function Auth({ onLogin }: AuthProps) {
         return;
       }
       const meRes = await getUserInfo();
-      storeAuth(meRes.username || username.trim());
-      toast.success(t("messages.loginSuccess"));
+      storeAuth(meRes.username || loginUsername);
+      toast.success(
+        registering
+          ? t("messages.registrationSuccess")
+          : t("messages.loginSuccess"),
+      );
       onLogin(
-        meRes.username || username.trim(),
+        meRes.username || loginUsername,
         meRes.userId || undefined,
         !!meRes.is_admin,
       );
     } catch (err: unknown) {
+      if (accountCreated) {
+        // 账号已创建，自动登录失败时引导用户登录，避免重复提交注册。
+        switchView("login");
+        toast.info(t("messages.registrationNeedsLogin"));
+        return;
+      }
       const error = err as {
         message?: string;
         response?: { data?: { error?: string } };
       };
+      const message = error?.response?.data?.error || error?.message;
+      const invalidCredentials =
+        message === "Invalid username or password" ||
+        message === "Incorrect password";
       toast.error(
-        error?.response?.data?.error ||
-          error?.message ||
-          t("errors.unknownError"),
+        invalidCredentials
+          ? t("errors.invalidCredentials")
+          : message || t("errors.unknownError"),
       );
     } finally {
       setLoading(false);
@@ -586,9 +613,10 @@ export function Auth({ onLogin }: AuthProps) {
    */
   async function handlePasskeyLogin() {
     if (loading) return;
+    const loginUsername = getUsername();
     setLoading(true);
     try {
-      const res = await authenticateWithWebAuthn(username, rememberMe);
+      const res = await authenticateWithWebAuthn(loginUsername, rememberMe);
       if (!res?.success) throw new Error(t("auth.passkeyLoginFailed"));
 
       if (isInMobileWebView()) {
@@ -616,10 +644,10 @@ export function Auth({ onLogin }: AuthProps) {
       }
 
       const meRes = await getUserInfo();
-      storeAuth(meRes.username || res.username || username.trim());
+      storeAuth(meRes.username || res.username || loginUsername);
       toast.success(t("messages.loginSuccess"));
       onLogin(
-        meRes.username || res.username || username.trim(),
+        meRes.username || res.username || loginUsername,
         meRes.userId || res.userId || undefined,
         !!(meRes.is_admin || res.is_admin),
       );
@@ -639,81 +667,6 @@ export function Auth({ onLogin }: AuthProps) {
               !/NotAllowedError|AbortError/i.test(error.message)
                 ? error.message
                 : t("auth.passkeyLoginFailed")),
-      );
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  async function handleRegister(e: React.FormEvent) {
-    e.preventDefault();
-    if (!username.trim()) {
-      toast.error(t("errors.requiredField"));
-      return;
-    }
-    if (password.length < 6) {
-      toast.error(t("errors.minLength", { min: 6 }));
-      return;
-    }
-    if (password !== confirmPassword) {
-      toast.error(t("errors.passwordMismatch"));
-      return;
-    }
-    setLoading(true);
-    try {
-      await registerUser(username.trim(), password);
-      const res = await loginUser(username.trim(), password, rememberMe);
-      if (res.requires_totp) {
-        setTotpTempToken(res.temp_token);
-        setView("totp");
-        return;
-      }
-      if (isInMobileWebView()) {
-        // Native-app requests get the JWT in the login response body.
-        const token = res?.token ?? "";
-        (window as ExtendedWindow).ReactNativeWebView?.postMessage(
-          JSON.stringify({ type: "AUTH_SUCCESS", token }),
-        );
-        setWebviewAuthSuccess(true);
-        return;
-      }
-      if (isInElectronWebView()) {
-        // Registration inside the Remote Sync iframe must hand off to the
-        // parent window the same way handleLogin does -- otherwise this
-        // component's own onLogin() below fires on the iframe's own,
-        // independent copy of the app, rendering the full remote AppShell
-        // inside the small login dialog instead of closing it.
-        const token = res?.token ?? (await getCurrentToken());
-        window.parent.postMessage(
-          {
-            type: "AUTH_SUCCESS",
-            source: "auth_component",
-            platform: "desktop",
-            token: token ?? null,
-            timestamp: Date.now(),
-          },
-          "*",
-        );
-        setWebviewAuthSuccess(true);
-        return;
-      }
-      const meRes = await getUserInfo();
-      storeAuth(meRes.username || username.trim());
-      toast.success(t("messages.registrationSuccess"));
-      onLogin(
-        meRes.username || username.trim(),
-        meRes.userId || undefined,
-        !!meRes.is_admin,
-      );
-    } catch (err: unknown) {
-      const error = err as {
-        message?: string;
-        response?: { data?: { error?: string } };
-      };
-      toast.error(
-        error?.response?.data?.error ||
-          error?.message ||
-          t("errors.unknownError"),
       );
     } finally {
       setLoading(false);
@@ -740,9 +693,7 @@ export function Auth({ onLogin }: AuthProps) {
         return;
       }
       if (isInElectronWebView()) {
-        // See the equivalent branch in handleLogin: the iframe never sends
-        // X-Electron-App, so the JWT never lands in the response body here
-        // either -- read it back from the HttpOnly cookie that was just set.
+        // 与密码登录一致，内嵌页面的响应可能没有令牌，需通过已设置的 Cookie 获取。
         const token = res?.token ?? (await getCurrentToken());
         window.parent.postMessage(
           {
@@ -786,13 +737,15 @@ export function Auth({ onLogin }: AuthProps) {
 
   async function handleResetInitiate(e: React.FormEvent) {
     e.preventDefault();
-    if (!username.trim()) {
+    const resetUsername = getUsername();
+    if (!resetUsername) {
       toast.error(t("errors.requiredField"));
       return;
     }
     setLoading(true);
     try {
-      await initiatePasswordReset(username.trim());
+      await initiatePasswordReset(resetUsername);
+      setUsername(resetUsername);
       setResetStep("code");
       toast.success(t("messages.resetCodeSent"));
     } catch (err: unknown) {
@@ -814,7 +767,7 @@ export function Auth({ onLogin }: AuthProps) {
     e.preventDefault();
     setLoading(true);
     try {
-      const res = await verifyPasswordResetCode(username.trim(), resetCode);
+      const res = await verifyPasswordResetCode(username, resetCode);
       setResetTempToken(res.tempToken as string);
       setResetStep("newpass");
       toast.success(t("messages.codeVerified"));
@@ -835,17 +788,11 @@ export function Auth({ onLogin }: AuthProps) {
 
   async function handleResetComplete(e: React.FormEvent) {
     e.preventDefault();
-    if (newPassword.length < 6) {
-      toast.error(t("errors.minLength", { min: 6 }));
-      return;
-    }
-    if (newPassword !== confirmNewPassword) {
-      toast.error(t("errors.passwordMismatch"));
-      return;
-    }
+    const newPassword = passwordRef.current?.value ?? "";
+    if (!isValidNewPassword(newPassword)) return;
     setLoading(true);
     try {
-      await completePasswordReset(username.trim(), resetTempToken, newPassword);
+      await completePasswordReset(username, resetTempToken, newPassword);
       toast.success(t("messages.passwordResetSuccess"));
       switchView("login");
     } catch (err: unknown) {
@@ -1097,6 +1044,10 @@ export function Auth({ onLogin }: AuthProps) {
       </div>
     );
 
+  const showRegisterTab =
+    (!passwordLoginDisabled || firstUser) && registrationAllowed;
+  const showRegisterLink =
+    view === "login" && registrationAllowed && !showRegisterTab;
   const TAB_ITEMS: { id: AuthView; label: string; show: boolean }[] = [
     {
       id: "login",
@@ -1108,7 +1059,7 @@ export function Auth({ onLogin }: AuthProps) {
     {
       id: "register",
       label: t("common.register"),
-      show: (passwordLoginAllowed || firstUser) && registrationAllowed,
+      show: showRegisterTab,
     },
     {
       id: "external",
@@ -1116,6 +1067,7 @@ export function Auth({ onLogin }: AuthProps) {
       show: ssoProviders.length > 0,
     },
   ];
+  const visibleTabs = TAB_ITEMS.filter((item) => item.show);
 
   return (
     <div className="fixed inset-0 flex flex-col bg-background overflow-hidden">
@@ -1213,6 +1165,7 @@ export function Auth({ onLogin }: AuthProps) {
               <div className="flex flex-col gap-5">
                 <button
                   onClick={() => switchView("login")}
+                  disabled={loading}
                   className="flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground transition-colors w-fit"
                 >
                   <ArrowLeft className="size-3.5" />
@@ -1262,8 +1215,10 @@ export function Auth({ onLogin }: AuthProps) {
                     <Field label={t("common.username")} htmlFor="reset-user">
                       <Input
                         id="reset-user"
-                        value={username}
-                        onChange={(e) => setUsername(e.target.value)}
+                        ref={usernameRef}
+                        name="username"
+                        autoComplete="username"
+                        defaultValue={username}
                         placeholder="your_username"
                         disabled={loading}
                       />
@@ -1323,8 +1278,9 @@ export function Auth({ onLogin }: AuthProps) {
                     <Field label={t("auth.newPassword")} htmlFor="new-pass">
                       <PasswordInput
                         id="new-pass"
-                        value={newPassword}
-                        onChange={setNewPassword}
+                        ref={passwordRef}
+                        name="newPassword"
+                        autoComplete="new-password"
                         disabled={loading}
                       />
                     </Field>
@@ -1334,8 +1290,9 @@ export function Auth({ onLogin }: AuthProps) {
                     >
                       <PasswordInput
                         id="confirm-new-pass"
-                        value={confirmNewPassword}
-                        onChange={setConfirmNewPassword}
+                        ref={confirmPasswordRef}
+                        name="confirmNewPassword"
+                        autoComplete="new-password"
                         disabled={loading}
                       />
                     </Field>
@@ -1358,17 +1315,31 @@ export function Auth({ onLogin }: AuthProps) {
               view === "register" ||
               view === "external") && (
               <div className="flex flex-col gap-5">
-                <div className="flex border border-border overflow-hidden">
-                  {TAB_ITEMS.filter((item) => item.show).map((item) => (
-                    <button
-                      key={item.id}
-                      onClick={() => switchView(item.id)}
-                      className={`flex-1 py-2.5 text-xs font-bold uppercase tracking-widest transition-colors ${view === item.id ? "bg-accent-brand text-background" : "text-muted-foreground hover:text-foreground hover:bg-muted"}`}
-                    >
-                      {item.label}
-                    </button>
-                  ))}
-                </div>
+                {visibleTabs.some((item) => item.id !== view) && (
+                  <div className="flex overflow-hidden border border-border text-center text-xs font-bold uppercase tracking-widest">
+                    {visibleTabs.map((item) =>
+                      view === item.id ? (
+                        <span
+                          key={item.id}
+                          aria-current="page"
+                          className="flex-1 border-b-2 border-accent-brand pt-2.5 pb-2 text-foreground"
+                        >
+                          {item.label}
+                        </span>
+                      ) : (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => switchView(item.id)}
+                          disabled={loading}
+                          className="flex-1 py-2.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                        >
+                          {item.label}
+                        </button>
+                      ),
+                    )}
+                  </div>
+                )}
 
                 <div className="flex flex-col gap-1">
                   <h1 className="text-xl font-bold">
@@ -1463,7 +1434,9 @@ export function Auth({ onLogin }: AuthProps) {
                                     <PasswordInput
                                       id={`ldap-pass-${provider.id}`}
                                       value={ldapPassword}
-                                      onChange={setLdapPassword}
+                                      onChange={(e) =>
+                                        setLdapPassword(e.target.value)
+                                      }
                                       disabled={isLoading}
                                     />
                                   </Field>
@@ -1502,14 +1475,19 @@ export function Auth({ onLogin }: AuthProps) {
                 )}
 
                 {view === "login" && (
-                  <form onSubmit={handleLogin} className="flex flex-col gap-4">
+                  <form
+                    onSubmit={handlePasswordSubmit}
+                    className="flex flex-col gap-4"
+                  >
                     <Field label={t("common.username")} htmlFor="login-user">
                       <div className="relative">
                         <User className="absolute left-2.5 top-1/2 -translate-y-1/2 size-4 text-muted-foreground pointer-events-none" />
                         <Input
                           id="login-user"
-                          value={username}
-                          onChange={(e) => setUsername(e.target.value)}
+                          ref={usernameRef}
+                          name="username"
+                          autoComplete="username"
+                          defaultValue={username}
                           placeholder="username"
                           className="pl-8"
                           disabled={loading}
@@ -1520,8 +1498,10 @@ export function Auth({ onLogin }: AuthProps) {
                     <Field label={t("common.password")} htmlFor="login-pass">
                       <PasswordInput
                         id="login-pass"
-                        value={password}
-                        onChange={setPassword}
+                        ref={passwordRef}
+                        name="password"
+                        autoComplete="current-password"
+                        placeholder={t("placeholders.enterPassword")}
                         disabled={loading}
                       />
                     </Field>
@@ -1544,6 +1524,7 @@ export function Auth({ onLogin }: AuthProps) {
                         <button
                           type="button"
                           onClick={() => switchView("reset")}
+                          disabled={loading}
                           className="justify-self-start text-xs text-muted-foreground hover:text-accent-brand transition-colors sm:justify-self-end"
                         >
                           {t("auth.forgotPassword")}
@@ -1553,7 +1534,7 @@ export function Auth({ onLogin }: AuthProps) {
                     <Button
                       type="submit"
                       className="w-full bg-accent-brand hover:bg-accent-brand/90 text-background font-bold h-10"
-                      disabled={loading || !passwordLoginAllowed}
+                      disabled={loading || passwordLoginDisabled}
                     >
                       {loading ? (
                         t("common.loading")
@@ -1564,7 +1545,7 @@ export function Auth({ onLogin }: AuthProps) {
                         </span>
                       )}
                     </Button>
-                    {!passwordLoginAllowed && (
+                    {passwordLoginDisabled && (
                       <p className="text-center text-[10px] text-muted-foreground">
                         {t("auth.passwordLoginDisabledDesc")}
                       </p>
@@ -1596,7 +1577,7 @@ export function Auth({ onLogin }: AuthProps) {
 
                 {view === "register" && (
                   <form
-                    onSubmit={handleRegister}
+                    onSubmit={handlePasswordSubmit}
                     className="flex flex-col gap-4"
                   >
                     <Field label={t("common.username")} htmlFor="reg-user">
@@ -1604,8 +1585,9 @@ export function Auth({ onLogin }: AuthProps) {
                         <User className="absolute left-2.5 top-1/2 -translate-y-1/2 size-4 text-muted-foreground pointer-events-none" />
                         <Input
                           id="reg-user"
-                          value={username}
-                          onChange={(e) => setUsername(e.target.value)}
+                          ref={usernameRef}
+                          name="username"
+                          autoComplete="username"
                           placeholder="choose_a_username"
                           className="pl-8"
                           disabled={loading}
@@ -1616,8 +1598,9 @@ export function Auth({ onLogin }: AuthProps) {
                     <Field label={t("common.password")} htmlFor="reg-pass">
                       <PasswordInput
                         id="reg-pass"
-                        value={password}
-                        onChange={setPassword}
+                        ref={passwordRef}
+                        name="password"
+                        autoComplete="new-password"
                         placeholder={t("auth.minChars", {
                           min: 6,
                           defaultValue: "min. 6 characters",
@@ -1631,8 +1614,9 @@ export function Auth({ onLogin }: AuthProps) {
                     >
                       <PasswordInput
                         id="reg-confirm"
-                        value={confirmPassword}
-                        onChange={setConfirmPassword}
+                        ref={confirmPasswordRef}
+                        name="confirmPassword"
+                        autoComplete="new-password"
                         disabled={loading}
                       />
                     </Field>
@@ -1654,31 +1638,19 @@ export function Auth({ onLogin }: AuthProps) {
                 )}
 
                 <Separator />
-                <p className="text-center text-xs text-muted-foreground">
-                  {view === "login" && registrationAllowed ? (
-                    <>
-                      {t("auth.noAccount", "Don't have an account?")}{" "}
-                      <button
-                        onClick={() => switchView("register")}
-                        className="text-accent-brand hover:text-accent-brand/70 font-bold transition-colors"
-                      >
-                        {t("common.register")}
-                      </button>
-                    </>
-                  ) : view === "register" &&
-                    passwordLoginAllowed &&
-                    !firstUser ? (
-                    <>
-                      {t("auth.hasAccount", "Already have an account?")}{" "}
-                      <button
-                        onClick={() => switchView("login")}
-                        className="text-accent-brand hover:text-accent-brand/70 font-bold transition-colors"
-                      >
-                        {t("common.login")}
-                      </button>
-                    </>
-                  ) : null}
-                </p>
+                {showRegisterLink && (
+                  <p className="text-center text-xs text-muted-foreground">
+                    {t("auth.noAccount", "Don't have an account?")}{" "}
+                    <button
+                      type="button"
+                      onClick={() => switchView("register")}
+                      disabled={loading}
+                      className="text-accent-brand hover:text-accent-brand/70 font-bold transition-colors"
+                    >
+                      {t("common.register")}
+                    </button>
+                  </p>
+                )}
                 <div className="flex items-center justify-between pt-1">
                   <span className="text-xs text-muted-foreground">
                     {t("common.language")}

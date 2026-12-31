@@ -2848,6 +2848,8 @@
     "databaseConnection": "Could not connect to the database",
     "unknownError": "Unknown error",
     "loginFailed": "Login failed",
+    "loginFieldsRequired": "Enter your username and password.",
+    "invalidCredentials": "Incorrect username or password. If you used autofill, check your saved login details.",
     "failedPasswordReset": "Failed to initiate password reset",
     "failedVerifyCode": "Failed to verify reset code",
     "failedCompleteReset": "Failed to complete password reset",
@@ -2878,7 +2880,8 @@
     "codeVerified": "Code verified successfully",
     "passwordResetSuccess": "Password reset successfully",
     "loginSuccess": "Login successful",
-    "registrationSuccess": "Registration successful"
+    "registrationSuccess": "Registration successful",
+    "registrationNeedsLogin": "Your account has been created. Use an available sign-in method to continue."
   },
   "profile": {
     "c2sTunnelConfigDesc": "Local desktop tunnels targeting configured SSH hosts.",
