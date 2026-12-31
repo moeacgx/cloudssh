@@ -2848,6 +2848,8 @@
     "databaseConnection": "无法连接到数据库",
     "unknownError": "未知错误",
     "loginFailed": "登录失败",
+    "loginFieldsRequired": "请输入用户名和密码。",
+    "invalidCredentials": "用户名或密码不正确。如果使用了自动填充，请检查浏览器保存的账号和密码。",
     "failedPasswordReset": "无法启动密码重置",
     "failedVerifyCode": "验证重置代码失败",
     "failedCompleteReset": "无法完成密码重置",
@@ -2878,7 +2880,8 @@
     "codeVerified": "验证码验证成功",
     "passwordResetSuccess": "密码重置成功",
     "loginSuccess": "登录成功",
-    "registrationSuccess": "注册成功"
+    "registrationSuccess": "注册成功",
+    "registrationNeedsLogin": "账号已创建，请选择一种可用的登录方式。"
   },
   "profile": {
     "c2sTunnelConfigDesc": "本地桌面隧道目标为已配置的 SSH 主机。",
